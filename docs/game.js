@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js?v=6';
+import * as music from './music.js?v=7';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
