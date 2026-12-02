@@ -62,7 +62,7 @@ export function trackFrom(raw) {
   return {
     id: raw.trackId, title: raw.trackName, artist: raw.artistName, artistId: raw.artistId,
     album: raw.collectionName || '', genre: raw.primaryGenreName || '', preview: raw.previewUrl,
-    art: (raw.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
+    art: (raw.artworkUrl100 || '').replace('100x100bb', '400x400bb'),
   };
 }
 const tracks = (results) => results.map(trackFrom).filter(Boolean);
@@ -82,7 +82,7 @@ export async function search(term) {
   ]);
   return {
     artists: artists.results.map((a) => ({ artist: a.artistName, genre: a.primaryGenreName })),
-    songs: tracks(songs.results).map((t) => ({ title: t.title, artist: t.artist, art: t.art.replace('600x600', '100x100') })),
+    songs: tracks(songs.results).map((t) => ({ title: t.title, artist: t.artist, art: t.art.replace('400x400', '100x100') })),
   };
 }
 
@@ -229,15 +229,17 @@ const sameSong = (a, b) => { const x = baseTitle(a), y = baseTitle(b); return x 
  */
 export async function resolveFavorite(fav, { deep = true } = {}) {
   const pool = await artistPool(fav.artist);
+  let searched = false;
   if (fav.title) {
     let track = pool.find((t) => sameSong(t.title, fav.title));
     if (!track && deep) {
+      searched = true;
       const res = tracks((await itunes('search', { term: `${fav.artist} ${baseTitle(fav.title)}`, media: 'music', entity: 'song', limit: 10 })).results);
       track = res.find((t) => sameSong(t.title, fav.title) && norm(t.artist).includes(norm(fav.artist).slice(0, 5)));
     }
-    if (track) return { track, pool, exact: true };
+    if (track) return { track, pool, exact: true, searched };
   }
-  return pool.length ? { track: pick(pool.slice(0, 40)), pool, exact: !fav.title } : null;
+  return pool.length ? { track: pick(pool.slice(0, 40)), pool, exact: !fav.title, searched } : null;
 }
 
 // ---------- questions: the answer + 3 songs by the same artist (topped up with same-genre songs)

@@ -1,7 +1,7 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js?v=5';
-import { hostSession, joinSession, cleanCode } from './net.js?v=5';
-import * as music from './music.js?v=5';
+import { Game } from './game.js?v=6';
+import { hostSession, joinSession, cleanCode } from './net.js?v=6';
+import * as music from './music.js?v=6';
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
 const SHORTCUT_NAME = 'Music Guesser';
@@ -151,13 +151,13 @@ async function pasteLink() {
 
 // ------------------------------------------------------------------ audio (all phones play in unison)
 
-// Two players: one plays the current song while the other downloads the next one,
-// so a phone on slow Wi-Fi still starts on time.
-const decks = [0, 1].map(() => { const a = new Audio(); a.preload = 'auto'; a.setAttribute('playsinline', ''); return a; });
-let cur = 0;
-const audio = { get el() { return decks[cur]; } };
-let audioTimer = null, stopTimer = null, curRound = null, needTap = false, corrections = 0;
-const stopAudio = () => decks.forEach((d) => d.pause());
+// Each 30-second clip is downloaded completely and decoded *before* it plays, then started at an
+// exact moment on the audio clock. Nothing streams or seeks while playing, so it can't stutter,
+// and every phone starts the clip at the same instant. The next song downloads during the current one.
+const AC = window.AudioContext || window.webkitAudioContext;
+let ctx = null, out = null, src = null, keepAlive = null;
+let audioTimer = null, curRound = null, needTap = false;
+const clips = new Map(); // url -> Promise<AudioBuffer>
 
 function silentWav() {
   const n = 800, buf = new ArrayBuffer(44 + n), v = new DataView(buf);
@@ -168,61 +168,95 @@ function silentWav() {
   for (let i = 0; i < n; i++) v.setUint8(44 + i, 128);
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 }
-// iOS only allows sound after a tap; playing silence on the Host/Join tap unlocks this element for the game.
+// iOS only allows sound after a tap, so the Host / Join / Start taps call this.
 function unlockAudio() {
   // "playback" = music-app behavior: plays even with the iPhone's silent switch on (Safari 17+)
   try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* older iOS */ }
-  const silence = silentWav();
-  for (const d of decks) { d.src = silence; d.dataset.src = ''; d.play().catch(() => {}); }
-}
-
-function load(deck, url) {
-  if (deck.dataset.src === url) return;
-  deck.dataset.src = url;
-  deck.src = url;
-  deck.load();
-}
-
-const expectedPos = () => (serverNow() - curRound.startAt) / 1000;
-
-function startPlayback() {
-  if (!curRound) return;
-  const el = audio.el, pos = expectedPos();
-  try { if (pos > 0.05) el.currentTime = pos; } catch { /* not loaded yet: the drift check fixes it */ }
-  el.play().then(() => { needTap = false; }).catch(() => { needTap = true; render(); });
-}
-
-// Every half second: if this phone is more than 0.3 s off from everyone else, jump to the right spot.
-setInterval(() => {
-  if (!curRound || needTap || S?.phase !== 'round' && S?.phase !== 'reveal') return;
-  const el = audio.el, pos = expectedPos();
-  if (pos < 0 || el.ended || (S.phase === 'reveal' && serverNow() > S.reveal?.endAt)) return;
-  if (el.paused && el.readyState >= 2 && pos < 29.5) { el.play().catch(() => {}); return; }
-  if (!el.paused && el.readyState >= 2 && Math.abs(el.currentTime - pos) > 0.3 && corrections < 6 && pos < 29.5) {
-    corrections++;
-    el.currentTime = pos;
+  if (!ctx && AC) { ctx = new AC(); out = ctx.createGain(); out.connect(ctx.destination); }
+  if (ctx) {
+    ctx.resume().catch(() => {});
+    const b = ctx.createBufferSource(); b.buffer = ctx.createBuffer(1, 1, 22050); b.connect(ctx.destination); b.start();
   }
-}, 500);
+  // a silent looping <audio> keeps older iPhones' sound on when the silent switch is on
+  if (!keepAlive) { keepAlive = new Audio(silentWav()); keepAlive.loop = true; keepAlive.setAttribute('playsinline', ''); }
+  keepAlive.play().catch(() => {});
+}
+
+function clip(url) {
+  if (!url || !ctx) return null;
+  if (!clips.has(url)) {
+    const p = fetch(url).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
+      .then((b) => new Promise((res, rej) => ctx.decodeAudioData(b, res, rej)));
+    p.catch(() => clips.delete(url)); // allow a retry
+    clips.set(url, p);
+    while (clips.size > 4) clips.delete(clips.keys().next().value); // decoded clips are big; keep a few
+  }
+  return clips.get(url);
+}
+
+function stopAudio(at) {
+  if (!src || !ctx) return;
+  const s = src, t = Math.max(ctx.currentTime, at || 0);
+  if (!at) src = null;
+  try {
+    out.gain.cancelScheduledValues(ctx.currentTime);
+    out.gain.setValueAtTime(1, Math.max(ctx.currentTime, t - 0.25));
+    out.gain.linearRampToValueAtTime(0.0001, t); // short fade instead of a click
+    s.stop(t + 0.02);
+  } catch { /* already stopped */ }
+}
+
+async function startPlayback() {
+  const r = curRound;
+  if (!r || !ctx) return;
+  if (ctx.state !== 'running') { await ctx.resume().catch(() => {}); }
+  if (ctx.state !== 'running') { needTap = true; render(); return; }
+  needTap = false;
+  let buf;
+  try { buf = await clip(r.preview); } catch { return; } // couldn't download: stay quiet rather than break the game
+  if (curRound !== r || !buf) return;
+  // server time → audio clock: when (in ctx time) did / will this song start?
+  const startCtx = ctx.currentTime + (r.startAt - serverNow()) / 1000;
+  const offset = Math.max(0, ctx.currentTime + 0.05 - startCtx); // joined late (slow download): skip ahead to stay in sync
+  if (offset >= buf.duration - 0.5) return;
+  stopAudio();
+  const s = ctx.createBufferSource();
+  s.buffer = buf;
+  s.connect(out);
+  out.gain.cancelScheduledValues(ctx.currentTime);
+  out.gain.setValueAtTime(1, ctx.currentTime);
+  s.start(Math.max(ctx.currentTime, startCtx), offset);
+  src = s;
+  if (S?.phase === 'reveal' && S.reveal) stopAudio(ctx.currentTime + (S.reveal.endAt - serverNow()) / 1000);
+}
 
 function syncAudio(prev, s) {
   const r = s.round;
   if (s.phase === 'round' && r?.preview && prev?.round?.startAt !== r.startAt) {
-    clearTimeout(audioTimer); clearTimeout(stopTimer);
+    clearTimeout(audioTimer);
     stopAudio();
-    const ready = decks.findIndex((d) => d.dataset.src === r.preview); // downloaded during the last song?
-    cur = ready >= 0 ? ready : 1 - cur;
-    load(audio.el, r.preview);
-    curRound = r; corrections = 0;
-    audioTimer = setTimeout(startPlayback, Math.max(0, r.startAt - serverNow()));
+    curRound = r;
+    clip(r.preview); // usually already downloaded during the previous song
+    // schedule a little early: the exact start time is set on the audio clock
+    audioTimer = setTimeout(startPlayback, Math.max(0, r.startAt - serverNow() - 1500));
   } else if (s.phase === 'reveal' && s.reveal && prev?.phase !== 'reveal') {
-    clearTimeout(stopTimer);
-    stopTimer = setTimeout(stopAudio, Math.max(0, s.reveal.endAt - serverNow()));
+    if (ctx) stopAudio(ctx.currentTime + Math.max(0, s.reveal.endAt - serverNow()) / 1000);
   } else if (s.phase !== 'round' && s.phase !== 'reveal') {
     clearTimeout(audioTimer);
     stopAudio();
     curRound = null;
   }
-  if (r?.next && (s.phase === 'round' || s.phase === 'reveal')) load(decks[1 - cur], r.next); // download the next song now
+  if (s.phase === 'round' || s.phase === 'reveal') {
+    clip(r?.next); // download the next song now
+    preloadImage(r?.art); preloadImage(r?.nextArt); // so the cover shows instantly at the reveal
+  }
+}
+
+const images = new Map();
+function preloadImage(url) {
+  if (!url || images.has(url)) return;
+  const i = new Image(); i.src = url; images.set(url, i);
+  if (images.size > 8) images.delete(images.keys().next().value);
 }
 
 // ------------------------------------------------------------------ sessions
@@ -572,7 +606,7 @@ function renderRound() {
     act({ type: 'answer', choice: pendingChoice }).then((res) => { if (!res.ok) { pendingChoice = null; render(); } });
     render();
   });
-  if (needTap) $('#tapSound').onclick = () => { needTap = false; startPlayback(); render(); };
+  if (needTap) $('#tapSound').onclick = () => { unlockAudio(); startPlayback(); render(); };
   tick();
 }
 
@@ -631,6 +665,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   session?.wake();
   keepAwake();
+  if (ctx && ctx.state !== 'running') ctx.resume().then(() => curRound && startPlayback()).catch(() => {});
   if (screen === 'songs') updateSongs();
 });
 window.addEventListener('hashchange', () => { if (!session && screen === 'home') { screen = null; render(); } });

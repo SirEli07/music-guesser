@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js?v=5';
+import * as music from './music.js?v=6';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
@@ -144,9 +144,12 @@ export class Game {
       try {
         let pick;
         try { pick = await this.pickAnswer(); }
-        catch (e) { // Blend couldn't find a playable favorite: use a chart song rather than stalling
+        catch (e) { // Blend couldn't find a playable favorite: try once more, then use a chart song rather than stalling
           if (this.settings.mode !== 'blend') throw e;
-          console.warn('blend fallback to popular', e);
+          try { pick = await this.pickAnswer(); } catch { /* use the charts */ }
+        }
+        if (!pick) {
+          console.warn('blend fallback to popular');
           pick = { answer: await this.popularAnswer(), from: { chart: true } };
         }
         const q = await music.makeQuestion(pick.answer, pick.pool);
@@ -190,11 +193,13 @@ export class Game {
       const shuffled = [...p.favs].sort(() => Math.random() - 0.5);
       // artists already looked up cost nothing, so try those first; allow at most 2 new lookups
       const order = [...shuffled.filter((f) => music.artistReady(f.artist)), ...shuffled.filter((f) => !music.artistReady(f.artist))].slice(0, 12);
-      let fallback = null, lookups = 0;
+      // budget: up to 3 new artist lookups and 2 targeted song searches per question (Apple allows ~18/min)
+      let fallback = null, lookups = 0, deep = 0;
       for (const fav of order) {
-        if (!music.artistReady(fav.artist) && ++lookups > 2) break;
+        if (!music.artistReady(fav.artist) && ++lookups > 3) break;
         let r = null;
-        try { r = await music.resolveFavorite(fav, { deep: false }); } catch (e) { console.warn('resolve failed', fav, e); }
+        try { r = await music.resolveFavorite(fav, { deep: !!fav.title && deep < 2 }); } catch (e) { console.warn('resolve failed', fav, e); }
+        if (r?.searched) deep++;
         if (!r || used.has(r.track.id)) continue;
         if (r.exact) return { answer: r.track, pool: r.pool, from: { name: p.name, exact: true } };
         fallback ||= { answer: r.track, pool: r.pool, from: { name: p.name, exact: false } };
@@ -259,6 +264,7 @@ export class Game {
         n: this.roundN, total: this.settings.rounds, preview: this.q.answer.preview, options: this.q.options,
         startAt: this.startAt, deadline: this.deadline, myChoice: p.answer ? p.answer.choice : null, guessTime: this.settings.guessTime,
         next: this.ready[0]?.answer.preview || null, // phones start downloading the next song early
+        art: this.q.answer.art, nextArt: this.ready[0]?.answer.art || null, // and the covers, so reveals show instantly
       };
     }
     if (this.phase === 'reveal') {
