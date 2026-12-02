@@ -1,0 +1,568 @@
+// Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
+import { Game } from './game.js';
+import { hostSession, joinSession, cleanCode } from './net.js';
+import * as music from './music.js';
+
+// The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
+const SHORTCUT_NAME = 'Music Guesser';
+const SHORTCUT_URL = './Music%20Guesser.shortcut'; // or paste an iCloud link to the shortcut here
+// Optional Spotify login: create an app at developer.spotify.com and paste its Client ID here.
+const SPOTIFY_CLIENT_ID = '';
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const LS = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { localStorage.setItem(k, JSON.stringify(v)); },
+};
+const randStr = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
+if (!LS.get('mg_pid')) LS.set('mg_pid', randStr(16));
+const PID = LS.get('mg_pid');
+const app = $('#app');
+const appUrl = () => location.origin + location.pathname;
+
+let S = null;            // game state from the host
+let session = null;      // hostSession or joinSession
+let isHosting = false;
+let roomCode = null;
+let overlay = null;      // 'songs' when the song picker is open
+let screen = null;
+let pendingChoice = null;
+let awaitingPaste = false;
+const serverNow = () => (session ? session.serverNow() : Date.now());
+
+const MODES = {
+  blend: ['Blend', "Answers come from everyone's songs, taking turns between players."],
+  popular: ['Popular', 'Songs from the current top charts.'],
+  random: ['Random', 'Anything goes. The hardest mode.'],
+};
+
+// ------------------------------------------------------------------ small helpers
+
+function toast(msg, ms = 2800) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => t.classList.remove('show'), ms);
+}
+function banner(msg) { const b = $('#banner'); b.textContent = msg || ''; b.classList.toggle('show', !!msg); }
+
+async function act(msg) {
+  if (!session) return { ok: false };
+  const r = await session.action(msg);
+  if (!r.ok && r.error) toast(r.error);
+  return r;
+}
+
+function avatar(name) {
+  let h = 0;
+  for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `<div class="avatar" style="background:hsl(${h} 70% 55%)">${esc(name.slice(0, 1).toUpperCase())}</div>`;
+}
+const me = () => S?.players.find((p) => p.id === S.you);
+const isHost = () => S && S.hostId === S.you;
+
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    if ([...document.scripts].some((s) => s.src === src)) return res();
+    const sc = document.createElement('script');
+    sc.src = src; sc.onload = res; sc.onerror = rej;
+    document.head.appendChild(sc);
+  });
+}
+
+let wakeLock = null;
+async function keepAwake() {
+  try { if (session && !wakeLock) { wakeLock = await navigator.wakeLock?.request('screen'); wakeLock?.addEventListener('release', () => { wakeLock = null; }); } } catch { /* unsupported */ }
+}
+
+// ------------------------------------------------------------------ my songs (favorites)
+
+const mySongs = () => LS.get('mg_songs', []);
+function saveSongs(list) {
+  const seen = new Set();
+  list = list.filter((x) => { const k = (x.title + '|' + x.artist).toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+  LS.set('mg_songs', list.slice(0, 300));
+  if (session) act({ type: 'favorites', favs: list });
+  if (screen === 'songs') updateSongs();
+}
+const songsFrom = (src) => mySongs().filter((s) => s.src === src);
+
+function parseSongText(text) {
+  return String(text || '').split(/\r?\n/).map((line) => {
+    let [title, artist] = line.split('\t');
+    if (artist === undefined && line.includes(' - ')) [title, artist] = line.split(' - ');
+    return { title: (title || '').trim(), artist: (artist || '').trim(), src: 'apple' };
+  }).filter((s) => s.title && s.artist);
+}
+
+function importApple(text) {
+  const songs = parseSongText(text);
+  if (!songs.length) { toast("Didn't find any songs. Run the shortcut first, then paste."); return false; }
+  saveSongs([...mySongs().filter((s) => s.src !== 'apple'), ...songs]);
+  awaitingPaste = false;
+  toast(`Added ${songs.length} songs from Apple Music 🎉`);
+  return true;
+}
+
+async function pasteSongs() {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (importApple(text)) return;
+  } catch { /* clipboard blocked: show the manual box */ }
+  $('#pasteBox').hidden = false;
+  $('#pasteArea').focus();
+}
+
+// Optional Spotify login (Authorization Code + PKCE, no server needed)
+async function spotifyConnect() {
+  const verifier = randStr(64);
+  LS.set('mg_sp_verifier', verifier);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: SPOTIFY_CLIENT_ID, response_type: 'code', redirect_uri: appUrl(), state: 'spotify',
+    code_challenge_method: 'S256', code_challenge: challenge, scope: 'user-top-read user-library-read',
+  });
+}
+async function spotifyFinish(code) {
+  history.replaceState(null, '', appUrl());
+  try {
+    const tok = await fetch('https://accounts.spotify.com/api/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id: SPOTIFY_CLIENT_ID, grant_type: 'authorization_code', code, redirect_uri: appUrl(), code_verifier: LS.get('mg_sp_verifier', '') }),
+    }).then((r) => r.json());
+    if (!tok.access_token) throw new Error(tok.error_description || 'login failed');
+    const get = (u) => fetch('https://api.spotify.com/v1/' + u, { headers: { Authorization: 'Bearer ' + tok.access_token } }).then((r) => r.json());
+    const lists = await Promise.all([get('me/top/tracks?limit=50&time_range=short_term'), get('me/top/tracks?limit=50&time_range=medium_term'), get('me/tracks?limit=50')]);
+    const songs = lists.flatMap((l) => (l.items || []).map((it) => it.track || it)).filter((t) => t?.name)
+      .map((t) => ({ title: t.name, artist: t.artists?.[0]?.name || '', src: 'spotify' }));
+    saveSongs([...mySongs().filter((s) => s.src !== 'spotify'), ...songs]);
+    toast(`Added ${songs.length} songs from Spotify 🎉`);
+  } catch (e) { toast('Spotify: ' + e.message, 4000); }
+}
+
+// ------------------------------------------------------------------ audio (all phones play in unison)
+
+const audio = new Audio();
+audio.preload = 'auto';
+audio.setAttribute('playsinline', '');
+let audioTimer = null, stopTimer = null, curRound = null, corrected = false, needTap = false;
+
+function silentWav() {
+  const n = 800, buf = new ArrayBuffer(44 + n), v = new DataView(buf);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 8000, true); v.setUint32(28, 8000, true);
+  v.setUint16(32, 1, true); v.setUint16(34, 8, true); w(36, 'data'); v.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) v.setUint8(44 + i, 128);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+// iOS only allows sound after a tap; playing silence on the Host/Join tap unlocks this element for the game.
+function unlockAudio() { audio.src = silentWav(); audio.play().catch(() => {}); }
+
+function startPlayback() {
+  if (!curRound) return;
+  const offset = (serverNow() - curRound.startAt) / 1000;
+  try { if (offset > 0.05) audio.currentTime = offset; } catch { /* not loaded yet */ }
+  audio.play().then(() => { needTap = false; }).catch(() => { needTap = true; render(); });
+}
+audio.addEventListener('playing', () => { // clip buffered late? jump to where everyone else is
+  if (!curRound || corrected) return;
+  corrected = true;
+  const expected = (serverNow() - curRound.startAt) / 1000;
+  if (expected > 0 && Math.abs(audio.currentTime - expected) > 0.25) audio.currentTime = expected;
+});
+
+function syncAudio(prev, s) {
+  const r = s.round;
+  if (s.phase === 'round' && r?.preview && prev?.round?.startAt !== r.startAt) {
+    clearTimeout(audioTimer); clearTimeout(stopTimer);
+    audio.pause();
+    curRound = r; corrected = false;
+    audio.src = r.preview;
+    audio.load();
+    audioTimer = setTimeout(startPlayback, Math.max(0, r.startAt - serverNow()));
+  } else if (s.phase === 'reveal' && s.reveal && prev?.phase !== 'reveal') {
+    clearTimeout(stopTimer);
+    stopTimer = setTimeout(() => audio.pause(), Math.max(0, s.reveal.endAt - serverNow()));
+  } else if (s.phase !== 'round' && s.phase !== 'reveal') {
+    clearTimeout(audioTimer);
+    audio.pause();
+    curRound = null;
+  }
+}
+
+// ------------------------------------------------------------------ sessions
+
+function onState(state) {
+  const prev = S;
+  S = state;
+  if (prev?.round?.startAt !== S.round?.startAt) pendingChoice = null;
+  if (S.message && S.message !== prev?.message) toast(S.message, 4500);
+  syncAudio(prev, S);
+  render();
+}
+
+function myInfo() {
+  const name = ($('#name')?.value ?? LS.get('mg_name', '')).trim();
+  if (!name) { toast('Enter your name first'); $('#name')?.focus(); return null; }
+  LS.set('mg_name', name);
+  return { pid: PID, name, favs: mySongs() };
+}
+
+function hostGame() {
+  const info = myInfo();
+  if (!info) return;
+  unlockAudio();
+  isHosting = true;
+  session = hostSession({
+    game: new Game(), me: info, onState,
+    onReady: (code) => { roomCode = code; history.replaceState(null, '', '#' + code); render(); },
+    onError: (e) => { toast("Couldn't create a game: " + (e.type || e.message), 5000); leave(); },
+  });
+  keepAwake();
+  render();
+}
+
+function joinGame(code) {
+  const info = myInfo();
+  code = cleanCode(code);
+  if (!info) return;
+  if (code.length !== 4) { toast('Enter the 4-letter game code'); return; }
+  unlockAudio();
+  isHosting = false;
+  roomCode = code;
+  history.replaceState(null, '', '#' + code);
+  session = joinSession({
+    code, me: info, onState,
+    onStatus: (st) => {
+      if (st === 'connected') banner('');
+      else if (st === 'reconnecting') banner('Reconnecting to the host…');
+      else if (st === 'notfound') { toast(`No game found with code ${code}. Check the code, and make sure the host's screen is on.`, 5000); leave(); }
+      else if (st === 'incompatible') { toast('This browser can’t connect. Use Safari or Chrome.'); leave(); }
+    },
+  });
+  keepAwake();
+  render();
+}
+
+function leave() {
+  session?.close();
+  session = null; S = null; isHosting = false; roomCode = null;
+  audio.pause(); clearTimeout(audioTimer); curRound = null;
+  wakeLock?.release?.(); wakeLock = null;
+  banner('');
+  history.replaceState(null, '', appUrl());
+  render();
+}
+
+// ------------------------------------------------------------------ rendering
+
+function render() {
+  if (overlay === 'songs') return mount('songs', buildSongs, updateSongs);
+  if (!session) return mount('home', buildHome);
+  if (!S || (isHosting && !roomCode)) return mount('connecting', buildConnecting);
+  if (S.phase === 'lobby') return mount('lobby', buildLobby, updateLobby);
+  if (S.phase === 'loading') return mount('loading', renderLoading, renderLoading);
+  if (S.phase === 'round') return mount('round', renderRound, renderRound);
+  if (S.phase === 'reveal') return mount('reveal', renderReveal, renderReveal);
+  if (S.phase === 'final') return mount('final', renderFinal, renderFinal);
+}
+// build a screen once, then only update its dynamic parts (keeps text boxes focused)
+function mount(name, build, update) {
+  if (screen !== name) { screen = name; window.scrollTo(0, 0); build(); if (update && update !== build) update(); }
+  else if (update) update();
+}
+
+function buildHome() {
+  const code = cleanCode(location.hash.slice(1));
+  const n = mySongs().length;
+  app.innerHTML = `
+    <div class="logo">🎧</div>
+    <h1 class="center">Music Guesser</h1>
+    <p class="center dim">Hear a song. Pick it fast. Beat your friends.</p>
+    <div class="card">
+      <h2>Your name</h2>
+      <input id="name" type="text" maxlength="20" autocomplete="off" placeholder="e.g. Alex" value="${esc(LS.get('mg_name', ''))}">
+    </div>
+    <button id="songsBtn" class="card songs-btn">
+      <span><b>My songs</b><br><span class="dim small">${n ? `${n} added` : 'Add from Apple Music or search'}</span></span><span class="chev">›</span>
+    </button>
+    ${code.length === 4 ? `
+      <button id="joinLink" class="btn-primary">Join game ${esc(code)}</button>
+      <button id="hostBtn" class="btn-ghost">Host a new game instead</button>` : `
+      <button id="hostBtn" class="btn-primary">Host a game</button>
+      <div class="card">
+        <h2>Join a game</h2>
+        <div class="row"><input id="code" type="text" maxlength="4" placeholder="CODE" autocapitalize="characters" autocomplete="off" class="code-in"><button id="joinBtn">Join</button></div>
+      </div>`}
+    <p class="center dim small">Turn your volume up 🔊</p>`;
+  $('#songsBtn').onclick = () => { overlay = 'songs'; render(); };
+  $('#hostBtn').onclick = hostGame;
+  if ($('#joinLink')) $('#joinLink').onclick = () => joinGame(code);
+  if ($('#joinBtn')) {
+    $('#joinBtn').onclick = () => joinGame($('#code').value);
+    $('#code').onkeydown = (e) => { if (e.key === 'Enter') joinGame($('#code').value); };
+    $('#code').oninput = (e) => { e.target.value = cleanCode(e.target.value); };
+  }
+}
+
+function buildConnecting() {
+  app.innerHTML = `<div class="spinner"></div>
+    <p class="center dim">${isHosting ? 'Creating your game…' : `Connecting to game ${esc(roomCode)}…`}</p>
+    <button id="cancel" class="btn-ghost" style="margin-top:20px">Cancel</button>`;
+  $('#cancel').onclick = leave;
+}
+
+// ---- song picker
+
+function buildSongs() {
+  const inGame = !!session;
+  app.innerHTML = `
+    <div class="top"><h1>My songs</h1><button id="done">Done</button></div>
+    <p class="dim small">In <b>Blend</b> mode, answers come from these.</p>
+    <div class="card">
+      <h2>Apple Music <span class="free">free</span></h2>
+      <p id="appleStatus" class="small"></p>
+      <ol class="steps">
+        <li><a class="btn-link" href="${SHORTCUT_URL}">Get the shortcut</a> <span class="dim small">one time only. Tap “Add Shortcut”.</span></li>
+        <li><a class="btn-link" id="runSc" href="shortcuts://run-shortcut?name=${encodeURIComponent(SHORTCUT_NAME)}">Run it</a> <span class="dim small">copies your most-played songs${inGame ? '. <b>Hosts:</b> do this before starting a game' : ''}</span></li>
+        <li><button id="paste" class="btn-apple">Paste my songs</button></li>
+      </ol>
+      <div id="pasteBox" hidden>
+        <p class="dim small">Long-press below and tap <b>Paste</b>:</p>
+        <textarea id="pasteArea" rows="3" placeholder="Paste here"></textarea>
+      </div>
+    </div>
+    ${SPOTIFY_CLIENT_ID ? `<div class="card"><h2>Spotify</h2><p id="spStatus" class="small"></p><button id="spBtn" class="btn-spotify" style="width:100%">Connect Spotify</button></div>` : ''}
+    <div class="card">
+      <h2>Search songs or artists</h2>
+      <input id="q" type="search" placeholder="e.g. Taylor Swift, Mr. Brightside" autocomplete="off">
+      <div id="results" class="results"></div>
+      <div id="added" class="chips"></div>
+    </div>`;
+  $('#done').onclick = () => { overlay = null; render(); };
+  $('#runSc').onclick = () => { awaitingPaste = true; };
+  $('#paste').onclick = pasteSongs;
+  $('#pasteArea').oninput = (e) => { if (importApple(e.target.value)) { e.target.value = ''; $('#pasteBox').hidden = true; } };
+  if ($('#spBtn')) $('#spBtn').onclick = spotifyConnect;
+  let timer, seq = 0;
+  $('#q').oninput = (e) => {
+    clearTimeout(timer);
+    const term = e.target.value.trim();
+    if (term.length < 2) { $('#results').innerHTML = ''; return; }
+    timer = setTimeout(async () => {
+      const my = ++seq;
+      try {
+        const r = await music.search(term);
+        if (my === seq) showResults(r);
+      } catch { if (my === seq) $('#results').innerHTML = '<p class="dim small">Search failed. Check your connection.</p>'; }
+    }, 450);
+  };
+}
+
+function showResults({ artists, songs }) {
+  const items = [
+    ...artists.map((a) => ({ artist: a.artist, title: '', label: a.artist, sub: `Artist${a.genre ? ' · ' + a.genre : ''}`, art: '' })),
+    ...songs.map((s) => ({ artist: s.artist, title: s.title, label: s.title, sub: s.artist, art: s.art })),
+  ];
+  $('#results').innerHTML = items.map((it, i) => `
+    <button class="result-row" data-i="${i}">
+      <span class="thumb" style="${it.art ? `background-image:url('${esc(it.art)}')` : ''}">${it.art ? '' : '👤'}</span>
+      <span class="grow"><b>${esc(it.label)}</b><br><span class="dim small">${esc(it.sub)}</span></span><span class="plus">＋</span>
+    </button>`).join('') || '<p class="dim small">No matches.</p>';
+  $('#results').querySelectorAll('.result-row').forEach((b) => b.onclick = () => {
+    const it = items[+b.dataset.i];
+    saveSongs([...mySongs(), { title: it.title, artist: it.artist, src: 'search' }]);
+    b.classList.add('added'); b.querySelector('.plus').textContent = '✓';
+  });
+}
+
+function updateSongs() {
+  const apple = songsFrom('apple').length, sp = songsFrom('spotify').length;
+  $('#appleStatus').innerHTML = apple
+    ? `✓ ${apple} songs imported <button class="link" id="rmApple">remove</button>`
+    : awaitingPaste ? '<b>Back from Shortcuts?</b> Tap “Paste my songs”.' : '<span class="dim">Uses the songs you play most.</span>';
+  if ($('#rmApple')) $('#rmApple').onclick = () => saveSongs(mySongs().filter((s) => s.src !== 'apple'));
+  $('#paste').classList.toggle('pulse', awaitingPaste);
+  if ($('#spStatus')) $('#spStatus').innerHTML = sp ? `✓ ${sp} songs <button class="link" id="rmSp">remove</button>` : '';
+  if ($('#rmSp')) $('#rmSp').onclick = () => saveSongs(mySongs().filter((s) => s.src !== 'spotify'));
+  const picked = mySongs().map((s, i) => ({ ...s, i })).filter((s) => s.src === 'search');
+  $('#added').innerHTML = picked.map((s) => `<span class="chip">${esc(s.title ? `${s.title} · ${s.artist}` : s.artist)}<button data-i="${s.i}">×</button></span>`).join('');
+  $('#added').querySelectorAll('button').forEach((b) => b.onclick = () => { const l = mySongs(); l.splice(+b.dataset.i, 1); saveSongs(l); });
+}
+
+// ---- lobby
+
+function buildLobby() {
+  const link = appUrl() + '#' + roomCode;
+  app.innerHTML = `
+    <div class="top"><span class="dim">Game code</span><button id="leave" class="btn-small">Leave</button></div>
+    <div class="code">${esc(roomCode)}</div>
+    <div class="card invite">
+      <div id="qr" class="qr"></div>
+      <p class="small dim">Friends scan this with their camera, or open<br><b class="url">${esc(appUrl().replace(/^https?:\/\//, ''))}</b><br>and enter the code.</p>
+    </div>
+    <div class="card"><h2>Players</h2><div id="players" class="players"></div></div>
+    <button id="songsBtn" class="card songs-btn"><span><b>My songs</b><br><span class="dim small" id="songCount"></span></span><span class="chev">›</span></button>
+    <div class="card" id="settings"></div>
+    <div id="startArea"></div>`;
+  $('#leave').onclick = () => { if (!isHost() || confirm('You are the host. Leaving ends the game for everyone.')) leave(); };
+  $('#songsBtn').onclick = () => { overlay = 'songs'; render(); };
+  loadScript('https://unpkg.com/qrcode-generator@1.4.4/qrcode.js').then(() => {
+    const qr = window.qrcode(0, 'M');
+    qr.addData(link);
+    qr.make();
+    if ($('#qr')) $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+  }).catch(() => { $('#qr').remove(); });
+}
+
+function updateLobby() {
+  $('#players').innerHTML = S.players.map((p) => `
+    <div class="player ${p.connected ? '' : 'off'}">
+      ${avatar(p.name)}<span class="name">${esc(p.name)}${p.id === S.you ? ' <span class="dim">(you)</span>' : ''}</span>
+      ${p.favCount ? `<span class="tag">♫ ${p.favCount}</span>` : ''}
+      ${p.id === S.hostId ? '<span class="tag host">host</span>' : ''}
+    </div>`).join('');
+  const n = mySongs().length;
+  $('#songCount').textContent = n ? `${n} songs for Blend mode` : 'Add songs for Blend mode';
+
+  const st = S.settings, host = isHost(), el = $('#settings');
+  if (host) {
+    el.innerHTML = `
+      <h2>Game mode</h2>
+      <div class="seg">${Object.entries(MODES).map(([k, [label]]) => `<button data-mode="${k}" class="${st.mode === k ? 'on' : ''}">${label}</button>`).join('')}</div>
+      <p class="dim small" style="margin-top:8px">${MODES[st.mode][1]}</p>
+      <h2 style="margin-top:18px">Time to guess: <span id="gtLabel" class="val">${st.guessTime}s</span></h2>
+      <input id="gt" type="range" min="5" max="30" step="1" value="${st.guessTime}">
+      <h2 style="margin-top:14px">Songs</h2>
+      <div class="seg" style="grid-template-columns:repeat(4,1fr)">${[5, 10, 15, 20].map((k) => `<button data-rounds="${k}" class="${st.rounds === k ? 'on' : ''}">${k}</button>`).join('')}</div>`;
+    el.querySelectorAll('[data-mode]').forEach((b) => b.onclick = () => act({ type: 'settings', settings: { mode: b.dataset.mode } }));
+    el.querySelectorAll('[data-rounds]').forEach((b) => b.onclick = () => act({ type: 'settings', settings: { rounds: +b.dataset.rounds } }));
+    $('#gt').oninput = (e) => { $('#gtLabel').textContent = e.target.value + 's'; };
+    $('#gt').onchange = (e) => act({ type: 'settings', settings: { guessTime: +e.target.value } });
+  } else {
+    el.innerHTML = `<h2>Game settings</h2><p><b>${MODES[st.mode][0]}</b> · ${st.rounds} songs · ${st.guessTime}s to guess</p>
+      <p class="dim small" style="margin-top:4px">${MODES[st.mode][1]}</p>`;
+  }
+  const hostName = S.players.find((p) => p.id === S.hostId)?.name || 'the host';
+  $('#startArea').innerHTML = host
+    ? `<button id="startBtn" class="btn-primary">Start game ▶</button>
+       <p class="center dim small" style="margin-top:10px">You're hosting. Keep this screen open until the game ends.</p>`
+    : `<p class="center dim">Waiting for ${esc(hostName)} to start…</p>`;
+  if (host) $('#startBtn').onclick = () => { unlockAudio(); act({ type: 'start' }); };
+}
+
+// ---- game screens
+
+function renderLoading() {
+  app.innerHTML = `<div class="spinner"></div><p class="center dim">Picking songs…</p>
+    ${isHost() ? '<button id="cancel" class="btn-ghost" style="margin-top:20px">Cancel</button>' : ''}`;
+  if (isHost()) $('#cancel').onclick = () => act({ type: 'lobby' });
+}
+
+function scoreboard(withDelta) {
+  const ps = [...S.players].sort((a, b) => b.score - a.score);
+  return `<div class="players board">${ps.map((p) => `
+    <div class="player ${p.connected ? '' : 'off'}">${avatar(p.name)}<span class="name">${esc(p.name)}</span>
+      ${withDelta && p.last ? (p.last.correct ? `<span class="delta">+${p.last.points}</span>` : '<span class="delta bad">✗</span>') : ''}
+      <span class="pts">${p.score}</span></div>`).join('')}</div>`;
+}
+
+function renderRound() {
+  const r = S.round, now = serverNow();
+  if (now < r.startAt) {
+    app.innerHTML = `
+      <div class="top"><span>Song ${r.n} / ${r.total}</span><span class="dim">${MODES[S.settings.mode][0]}</span></div>
+      <div class="big">${Math.ceil((r.startAt - now) / 1000)}</div>
+      <p class="center dim">Get ready…</p>
+      ${r.n > 1 ? `<div class="card"><h2>Scores</h2>${scoreboard(false)}</div>` : ''}`;
+    return;
+  }
+  const mine = r.myChoice ?? pendingChoice;
+  const live = S.players.filter((p) => p.connected);
+  const answered = live.filter((p) => p.answered).length;
+  app.innerHTML = `
+    <div class="top"><span>Song ${r.n} / ${r.total}</span><span class="secs" id="secs"></span></div>
+    <div class="timer"><div id="bar"></div></div>
+    <div class="disc spin"></div>
+    <p class="status">${needTap ? '<button id="tapSound">🔊 Tap for sound</button>'
+      : mine != null ? `Locked in! Waiting for others (${answered}/${live.length})` : 'What song is this?'}</p>
+    <div class="options">${r.options.map((o, i) => `
+      <button class="opt c${i} ${mine != null ? (mine === i ? 'mine' : 'faded') : ''}" data-i="${i}" ${mine != null ? 'disabled' : ''}>
+        <span class="t">${esc(o.title)}</span><span class="a">${esc(o.artist)}</span></button>`).join('')}</div>`;
+  app.querySelectorAll('.opt').forEach((b) => b.onclick = () => {
+    if (pendingChoice != null || S.round.myChoice != null) return;
+    pendingChoice = +b.dataset.i;
+    act({ type: 'answer', choice: pendingChoice }).then((res) => { if (!res.ok) { pendingChoice = null; render(); } });
+    render();
+  });
+  if (needTap) $('#tapSound').onclick = () => { needTap = false; startPlayback(); render(); };
+  tick();
+}
+
+function renderReveal() {
+  const r = S.round, rv = S.reveal, my = me()?.last;
+  const res = !my || my.choice == null ? ['bad', '⏱ Too slow'] : my.correct ? ['good', `+${my.points}`] : ['bad', '✗ Nope'];
+  app.innerHTML = `
+    <div class="top"><span>Song ${r.n} / ${r.total}</span><span class="dim">${MODES[S.settings.mode][0]}</span></div>
+    <div class="art" style="background-image:url('${esc(rv.art)}')"></div>
+    <div class="center"><p class="song-title">${esc(rv.title)}</p><p class="dim">${esc(rv.artist)} · ${esc(rv.album)}</p></div>
+    <p class="result ${res[0]}">${res[1]}</p>
+    <div class="options">${r.options.map((o, i) => `
+      <button class="opt c${i} ${i === rv.correct ? 'right' : i === r.myChoice ? 'wrong' : 'faded'}" disabled>
+        <span class="t">${esc(o.title)}</span><span class="a">${esc(o.artist)}</span></button>`).join('')}</div>
+    <div class="card">${scoreboard(true)}</div>`;
+}
+
+function renderFinal() {
+  const ps = [...S.players].sort((a, b) => b.score - a.score);
+  const medals = ['🥇', '🥈', '🥉'];
+  app.innerHTML = `
+    <div class="logo" style="margin-top:4vh">🏆</div>
+    <h1 class="center">${esc(ps[0]?.name || '')} wins!</h1>
+    <div class="card players board">${ps.map((p, i) => `
+      <div class="player"><span class="medal">${medals[i] || i + 1}</span>${avatar(p.name)}
+        <span class="name">${esc(p.name)}</span><span class="pts">${p.score}</span></div>`).join('')}</div>
+    ${isHost() ? '<button id="again" class="btn-primary">Play again</button>' : '<p class="center dim">Waiting for the host…</p>'}
+    <button id="leave" class="btn-ghost">Leave game</button>`;
+  if (isHost()) $('#again').onclick = () => act({ type: 'lobby' });
+  $('#leave').onclick = () => { if (!isHost() || confirm('Leaving ends the game for everyone.')) leave(); };
+}
+
+// per frame: timer bar, seconds left, countdown → song
+let lastKey = '';
+function tick() {
+  if (S?.phase === 'round' && S.round && !overlay) {
+    const r = S.round, now = serverNow();
+    const key = r.startAt + (now < r.startAt ? 'cd' + Math.ceil((r.startAt - now) / 1000) : 'play');
+    if (key !== lastKey) { lastKey = key; if (screen === 'round') renderRound(); return; }
+    const bar = $('#bar');
+    if (bar) {
+      const left = Math.max(0, r.deadline - now);
+      bar.style.width = (100 * left) / (r.guessTime * 1000) + '%';
+      $('#secs').textContent = Math.ceil(left / 1000) + 's';
+    }
+  } else lastKey = '';
+}
+(function loop() { tick(); requestAnimationFrame(loop); })();
+
+// ------------------------------------------------------------------ boot
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  session?.wake();
+  keepAwake();
+  if (screen === 'songs') updateSongs();
+});
+window.addEventListener('hashchange', () => { if (!session && screen === 'home') { screen = null; render(); } });
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+
+const qs = new URLSearchParams(location.search);
+if (qs.get('state') === 'spotify' && qs.get('code')) { overlay = 'songs'; spotifyFinish(qs.get('code')); }
+else if (qs.get('error')) history.replaceState(null, '', appUrl());
+if (!window.Peer) toast("Couldn't load the connection library. Check your internet connection.", 6000);
+render();

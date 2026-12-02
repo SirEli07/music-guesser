@@ -1,0 +1,131 @@
+// Songs come from Apple's free iTunes Search API, called straight from the host's phone.
+// Every question uses a free 30-second preview clip, so nobody needs a music subscription.
+// The API allows ~20 requests/minute, so results are cached and questions are prepared just ahead of time.
+
+const region = (navigator.language.split('-')[1] || 'us').toLowerCase();
+export const COUNTRY = /^[a-z]{2}$/.test(region) ? region : 'us';
+
+const cache = new Map();
+let lastReq = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function getJSON(url, tries = 3) {
+  if (cache.has(url)) return cache.get(url);
+  for (let i = 0; i < tries; i++) {
+    const wait = lastReq + 350 - Date.now();
+    lastReq = Math.max(Date.now(), lastReq + 350);
+    if (wait > 0) await sleep(wait);
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      cache.set(url, data);
+      return data;
+    } catch (e) {
+      if (i === tries - 1) throw e;
+      await sleep(1500 * (i + 1));
+    }
+  }
+}
+
+const itunes = (endpoint, params) =>
+  getJSON(`https://itunes.apple.com/${endpoint}?` + new URLSearchParams({ country: COUNTRY, ...params }));
+
+export function trackFrom(raw) {
+  if (!raw || raw.kind !== 'song' || !raw.previewUrl) return null;
+  return {
+    id: raw.trackId, title: raw.trackName, artist: raw.artistName, artistId: raw.artistId,
+    album: raw.collectionName || '', genre: raw.primaryGenreName || '', preview: raw.previewUrl,
+    art: (raw.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
+  };
+}
+const tracks = (results) => results.map(trackFrom).filter(Boolean);
+
+// "Song (feat. X) - Remastered" -> "song", so near-duplicates never appear as two options
+export const baseTitle = (t) => t.toLowerCase().replace(/\s*[([].*?[)\]]/g, '').replace(/\s+-\s+.*$/, '').replace(/[^\p{L}\p{N} ]/gu, '').trim();
+const norm = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+const shuffle = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+// ---------- search (for the "add songs" box)
+
+export async function search(term) {
+  const [songs, artists] = await Promise.all([
+    itunes('search', { term, media: 'music', entity: 'song', limit: 8 }),
+    itunes('search', { term, media: 'music', entity: 'musicArtist', limit: 3 }),
+  ]);
+  return {
+    artists: artists.results.map((a) => ({ artist: a.artistName, genre: a.primaryGenreName })),
+    songs: tracks(songs.results).map((t) => ({ title: t.title, artist: t.artist, art: t.art.replace('600x600', '100x100') })),
+  };
+}
+
+// ---------- song pools
+
+let popular = { at: 0, list: [] };
+export async function popularTracks() {
+  if (popular.list.length && Date.now() - popular.at < 3600e3) return popular.list;
+  const feed = await getJSON(`https://itunes.apple.com/${COUNTRY}/rss/topsongs/limit=100/json`);
+  const ids = feed.feed.entry.map((e) => e.id.attributes['im:id']);
+  const list = tracks((await itunes('lookup', { id: ids.join(',') })).results);
+  popular = { at: Date.now(), list };
+  return list;
+}
+
+const WORDS = ['love', 'night', 'fire', 'rain', 'heart', 'summer', 'dance', 'road', 'blue', 'gold', 'dream', 'light', 'home',
+  'girl', 'baby', 'river', 'moon', 'city', 'wild', 'sun', 'time', 'money', 'angel', 'ghost', 'ocean', 'train', 'radio', 'dark',
+  'sweet', 'run', 'paradise', 'honey', 'storm', 'electric', 'forever', 'lonely', 'highway', 'star', 'midnight', 'rose'];
+const GENRES = ['rock', 'pop', 'hip hop', 'country', 'r&b', 'indie', 'jazz', 'soul', 'funk', 'electronic', 'reggae', 'latin',
+  'folk', 'punk', 'disco', 'blues', 'metal', 'alternative'];
+
+export async function randomTrack(used) {
+  for (let i = 0; i < 4; i++) {
+    const term = pick(WORDS) + (Math.random() < 0.5 ? ' ' + pick(GENRES) : '');
+    const pool = tracks((await itunes('search', { term, media: 'music', entity: 'song', limit: 200 })).results).filter((t) => !used.has(t.id));
+    if (pool.length) return pick(pool);
+  }
+  throw new Error("couldn't find a random song");
+}
+
+const artistSongs = async (id) => tracks((await itunes('lookup', { id, entity: 'song', limit: 100 })).results);
+
+export async function resolveFavorite(fav) {
+  if (fav.title) {
+    const res = tracks((await itunes('search', { term: `${fav.artist} ${fav.title}`, media: 'music', entity: 'song', limit: 8 })).results);
+    const a = norm(fav.artist).slice(0, 6), t = baseTitle(fav.title);
+    return res.find((x) => norm(x.artist).startsWith(a) && baseTitle(x.title) === t) || res.find((x) => baseTitle(x.title) === t) || null;
+  }
+  const res = tracks((await itunes('search', { term: fav.artist, media: 'music', entity: 'song', attribute: 'artistTerm', limit: 60 })).results);
+  const exact = res.filter((x) => norm(x.artist) === norm(fav.artist));
+  const pool = (exact.length ? exact : res).slice(0, 25);
+  return pool.length ? pick(pool) : null;
+}
+
+// ---------- questions: the answer + 3 songs by the same artist (topped up with same-genre songs)
+
+async function distractors(answer, n = 3) {
+  const taken = new Set([baseTitle(answer.title)]);
+  const out = [];
+  const take = (pool) => {
+    for (const t of shuffle([...pool])) {
+      if (out.length >= n) return;
+      const b = baseTitle(t.title);
+      if (b && !taken.has(b)) { taken.add(b); out.push(t); }
+    }
+  };
+  try {
+    const songs = await artistSongs(answer.artistId);
+    take(songs.filter((t) => t.artist === answer.artist)); // same credited artist first, so the artist line doesn't give it away
+    take(songs.filter((t) => t.artistId === answer.artistId));
+  } catch { /* fall through to genre */ }
+  if (out.length < n && answer.genre) {
+    try { take(tracks((await itunes('search', { term: answer.genre, media: 'music', entity: 'song', limit: 100 })).results)); } catch { /* */ }
+  }
+  if (out.length < n) take(await popularTracks());
+  return out.slice(0, n);
+}
+
+export async function makeQuestion(answer) {
+  const options = shuffle([...(await distractors(answer)), answer]);
+  return { answer, options: options.map((o) => ({ title: o.title, artist: o.artist })), correct: options.indexOf(answer) };
+}
