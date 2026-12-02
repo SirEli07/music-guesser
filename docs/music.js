@@ -166,21 +166,36 @@ export async function randomTrack(used) {
 
 const artistSongs = async (id) => tracks((await itunes('lookup', { id, entity: 'song', limit: 100 })).results);
 
+// Up to 200 songs credited to this artist (one request, cached). Used both to find a
+// favorite song and as the pool of wrong answers, so a Blend question usually costs 1 request.
+async function artistPool(name) {
+  const res = tracks((await itunes('search', { term: name, media: 'music', entity: 'song', attribute: 'artistTerm', limit: 200 })).results);
+  const want = norm(name);
+  const credited = (t) => norm(t.artist) === want || t.artist.toLowerCase().split(/\s*(?:,|&|\bx\b|feat\.?|with)\s*/).some((a) => norm(a) === want);
+  const real = (t) => !/instrumental|karaoke|sped up|slowed|a cappella|acapella/i.test(t.title);
+  const pool = res.filter((t) => credited(t) && real(t));
+  return pool.length ? pool : res.filter((t) => norm(t.artist).includes(want));
+}
+
+const sameSong = (a, b) => { const x = baseTitle(a), y = baseTitle(b); return x && y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' ')); };
+
+/** A favorite → { track, pool }. Falls back to another song by the same artist if the exact song isn't on iTunes. */
 export async function resolveFavorite(fav) {
+  const pool = await artistPool(fav.artist);
   if (fav.title) {
-    const res = tracks((await itunes('search', { term: `${fav.artist} ${fav.title}`, media: 'music', entity: 'song', limit: 8 })).results);
-    const a = norm(fav.artist).slice(0, 6), t = baseTitle(fav.title);
-    return res.find((x) => norm(x.artist).startsWith(a) && baseTitle(x.title) === t) || res.find((x) => baseTitle(x.title) === t) || null;
+    let track = pool.find((t) => sameSong(t.title, fav.title));
+    if (!track) { // not in the artist's top results: one targeted search with the cleaned-up title
+      const res = tracks((await itunes('search', { term: `${fav.artist} ${baseTitle(fav.title)}`, media: 'music', entity: 'song', limit: 10 })).results);
+      track = res.find((t) => sameSong(t.title, fav.title) && norm(t.artist).includes(norm(fav.artist).slice(0, 5)));
+    }
+    if (track) return { track, pool };
   }
-  const res = tracks((await itunes('search', { term: fav.artist, media: 'music', entity: 'song', attribute: 'artistTerm', limit: 60 })).results);
-  const exact = res.filter((x) => norm(x.artist) === norm(fav.artist));
-  const pool = (exact.length ? exact : res).slice(0, 25);
-  return pool.length ? pick(pool) : null;
+  return pool.length ? { track: pick(pool.slice(0, 40)), pool } : null;
 }
 
 // ---------- questions: the answer + 3 songs by the same artist (topped up with same-genre songs)
 
-async function distractors(answer, n = 3) {
+async function distractors(answer, n = 3, hint = []) {
   const taken = new Set([baseTitle(answer.title)]);
   const out = [];
   const take = (pool) => {
@@ -190,11 +205,14 @@ async function distractors(answer, n = 3) {
       if (b && !taken.has(b)) { taken.add(b); out.push(t); }
     }
   };
-  try {
-    const songs = await artistSongs(answer.artistId);
-    take(songs.filter((t) => t.artist === answer.artist)); // same credited artist first, so the artist line doesn't give it away
-    take(songs.filter((t) => t.artistId === answer.artistId));
-  } catch { /* fall through to genre */ }
+  take(hint.filter((t) => t.artist === answer.artist)); // same credited artist first, so the artist line doesn't give it away
+  if (out.length < n) {
+    try {
+      const songs = await artistSongs(answer.artistId);
+      take(songs.filter((t) => t.artist === answer.artist));
+      take(songs.filter((t) => t.artistId === answer.artistId));
+    } catch { /* fall through to genre */ }
+  }
   if (out.length < n && answer.genre) {
     try { take(tracks((await itunes('search', { term: answer.genre, media: 'music', entity: 'song', limit: 100 })).results)); } catch { /* */ }
   }
@@ -202,7 +220,7 @@ async function distractors(answer, n = 3) {
   return out.slice(0, n);
 }
 
-export async function makeQuestion(answer) {
-  const options = shuffle([...(await distractors(answer)), answer]);
+export async function makeQuestion(answer, pool = []) {
+  const options = shuffle([...(await distractors(answer, 3, pool)), answer]);
   return { answer, options: options.map((o) => ({ title: o.title, artist: o.artist })), correct: options.indexOf(answer) };
 }

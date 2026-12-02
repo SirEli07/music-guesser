@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js';
+import * as music from './music.js?v=3';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
@@ -115,8 +115,14 @@ export class Game {
     while (gen === this.gen && !['lobby', 'final'].includes(this.phase)) {
       if (this.ready.length >= 2 || this.prepared >= this.settings.rounds) { await sleep(400); continue; }
       try {
-        const answer = await this.pickAnswer();
-        const q = await music.makeQuestion(answer);
+        let pick;
+        try { pick = await this.pickAnswer(); }
+        catch (e) { // Blend couldn't find a playable favorite: use a chart song rather than stalling
+          if (this.settings.mode !== 'blend') throw e;
+          console.warn('blend fallback to popular', e);
+          pick = { answer: await this.popularAnswer() };
+        }
+        const q = await music.makeQuestion(pick.answer, pick.pool);
         if (gen !== this.gen) return;
         this.used.add(q.answer.id);
         this.ready.push(q);
@@ -136,21 +142,25 @@ export class Game {
     }
   }
 
+  async popularAnswer() {
+    const pool = (await music.popularTracks()).filter((t) => !this.used.has(t.id));
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  /** → { answer, pool? } where pool is a list of songs by the same artist (for wrong answers) */
   async pickAnswer() {
     const used = this.used;
-    if (this.settings.mode === 'popular') {
-      const pool = (await music.popularTracks()).filter((t) => !used.has(t.id));
-      return pool[Math.floor(Math.random() * pool.length)];
-    }
-    if (this.settings.mode === 'random') return music.randomTrack(used);
+    if (this.settings.mode === 'popular') return { answer: await this.popularAnswer() };
+    if (this.settings.mode === 'random') return { answer: await music.randomTrack(used) };
     // blend: take turns between players who added songs
     const fans = [...this.players.values()].filter((p) => p.favs.length).sort((a, b) => a.order - b.order);
     const k = this.prepared % fans.length;
     for (let i = 0; i < fans.length; i++) {
-      const favs = [...fans[(k + i) % fans.length].favs].sort(() => Math.random() - 0.5).slice(0, 5);
+      const favs = [...fans[(k + i) % fans.length].favs].sort(() => Math.random() - 0.5).slice(0, 4);
       for (const fav of favs) {
-        const t = await music.resolveFavorite(fav);
-        if (t && !used.has(t.id)) return t;
+        let r = null;
+        try { r = await music.resolveFavorite(fav); } catch (e) { console.warn('resolve failed', fav, e); }
+        if (r && !used.has(r.track.id)) return { answer: r.track, pool: r.pool };
       }
     }
     throw new Error('no playable favorites');
@@ -225,7 +235,7 @@ export class Game {
 }
 
 function cleanFavs(favs) {
-  return (Array.isArray(favs) ? favs : []).slice(0, 300).map((f) => ({
+  return (Array.isArray(favs) ? favs : []).slice(0, 1000).map((f) => ({
     artist: String(f?.artist || '').trim().slice(0, 80), title: String(f?.title || '').trim().slice(0, 120),
   })).filter((f) => f.artist);
 }

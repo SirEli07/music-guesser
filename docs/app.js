@@ -1,7 +1,7 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js';
-import { hostSession, joinSession, cleanCode } from './net.js';
-import * as music from './music.js';
+import { Game } from './game.js?v=3';
+import { hostSession, joinSession, cleanCode } from './net.js?v=3';
+import * as music from './music.js?v=3';
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
 const SHORTCUT_NAME = 'Music Guesser';
@@ -84,7 +84,7 @@ const mySongs = () => LS.get('mg_songs', []);
 function saveSongs(list) {
   const seen = new Set();
   list = list.filter((x) => { const k = (x.title + '|' + x.artist).toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
-  LS.set('mg_songs', list.slice(0, 300));
+  LS.set('mg_songs', list.slice(0, 1000));
   if (session) act({ type: 'favorites', favs: list });
   if (screen === 'songs') updateSongs();
 }
@@ -165,7 +165,12 @@ function silentWav() {
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 }
 // iOS only allows sound after a tap; playing silence on the Host/Join tap unlocks this element for the game.
-function unlockAudio() { audio.src = silentWav(); audio.play().catch(() => {}); }
+function unlockAudio() {
+  // "playback" = music-app behavior: plays even with the iPhone's silent switch on (Safari 17+)
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* older iOS */ }
+  audio.src = silentWav();
+  audio.play().catch(() => {});
+}
 
 function startPlayback() {
   if (!curRound) return;
@@ -340,6 +345,7 @@ function buildSongs() {
         <li>Tap <b>⋯</b> → <b>Share</b> → <b>Copy link</b>.</li>
         <li><button class="btn-spotify paste-link">Paste playlist link</button></li>
       </ol>
+      <p class="dim small" style="margin-top:10px">Spotify shares the first 100 songs of each playlist. Paste more playlists to add more.</p>
     </div>
     <div id="linkBox" class="card" hidden>
       <p class="dim small">Long-press the box and tap <b>Paste</b>:</p>
