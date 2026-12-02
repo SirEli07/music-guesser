@@ -1,7 +1,7 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js?v=3';
-import { hostSession, joinSession, cleanCode } from './net.js?v=3';
-import * as music from './music.js?v=3';
+import { Game } from './game.js?v=5';
+import { hostSession, joinSession, cleanCode } from './net.js?v=5';
+import * as music from './music.js?v=5';
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
 const SHORTCUT_NAME = 'Music Guesser';
@@ -47,6 +47,7 @@ function toast(msg, ms = 2800) {
   clearTimeout(toast.t);
   toast.t = setTimeout(() => t.classList.remove('show'), ms);
 }
+let bannerTimer = null;
 function banner(msg) { const b = $('#banner'); b.textContent = msg || ''; b.classList.toggle('show', !!msg); }
 
 async function act(msg) {
@@ -150,10 +151,13 @@ async function pasteLink() {
 
 // ------------------------------------------------------------------ audio (all phones play in unison)
 
-const audio = new Audio();
-audio.preload = 'auto';
-audio.setAttribute('playsinline', '');
-let audioTimer = null, stopTimer = null, curRound = null, corrected = false, needTap = false;
+// Two players: one plays the current song while the other downloads the next one,
+// so a phone on slow Wi-Fi still starts on time.
+const decks = [0, 1].map(() => { const a = new Audio(); a.preload = 'auto'; a.setAttribute('playsinline', ''); return a; });
+let cur = 0;
+const audio = { get el() { return decks[cur]; } };
+let audioTimer = null, stopTimer = null, curRound = null, needTap = false, corrections = 0;
+const stopAudio = () => decks.forEach((d) => d.pause());
 
 function silentWav() {
   const n = 800, buf = new ArrayBuffer(44 + n), v = new DataView(buf);
@@ -168,40 +172,57 @@ function silentWav() {
 function unlockAudio() {
   // "playback" = music-app behavior: plays even with the iPhone's silent switch on (Safari 17+)
   try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* older iOS */ }
-  audio.src = silentWav();
-  audio.play().catch(() => {});
+  const silence = silentWav();
+  for (const d of decks) { d.src = silence; d.dataset.src = ''; d.play().catch(() => {}); }
 }
+
+function load(deck, url) {
+  if (deck.dataset.src === url) return;
+  deck.dataset.src = url;
+  deck.src = url;
+  deck.load();
+}
+
+const expectedPos = () => (serverNow() - curRound.startAt) / 1000;
 
 function startPlayback() {
   if (!curRound) return;
-  const offset = (serverNow() - curRound.startAt) / 1000;
-  try { if (offset > 0.05) audio.currentTime = offset; } catch { /* not loaded yet */ }
-  audio.play().then(() => { needTap = false; }).catch(() => { needTap = true; render(); });
+  const el = audio.el, pos = expectedPos();
+  try { if (pos > 0.05) el.currentTime = pos; } catch { /* not loaded yet: the drift check fixes it */ }
+  el.play().then(() => { needTap = false; }).catch(() => { needTap = true; render(); });
 }
-audio.addEventListener('playing', () => { // clip buffered late? jump to where everyone else is
-  if (!curRound || corrected) return;
-  corrected = true;
-  const expected = (serverNow() - curRound.startAt) / 1000;
-  if (expected > 0 && Math.abs(audio.currentTime - expected) > 0.25) audio.currentTime = expected;
-});
+
+// Every half second: if this phone is more than 0.3 s off from everyone else, jump to the right spot.
+setInterval(() => {
+  if (!curRound || needTap || S?.phase !== 'round' && S?.phase !== 'reveal') return;
+  const el = audio.el, pos = expectedPos();
+  if (pos < 0 || el.ended || (S.phase === 'reveal' && serverNow() > S.reveal?.endAt)) return;
+  if (el.paused && el.readyState >= 2 && pos < 29.5) { el.play().catch(() => {}); return; }
+  if (!el.paused && el.readyState >= 2 && Math.abs(el.currentTime - pos) > 0.3 && corrections < 6 && pos < 29.5) {
+    corrections++;
+    el.currentTime = pos;
+  }
+}, 500);
 
 function syncAudio(prev, s) {
   const r = s.round;
   if (s.phase === 'round' && r?.preview && prev?.round?.startAt !== r.startAt) {
     clearTimeout(audioTimer); clearTimeout(stopTimer);
-    audio.pause();
-    curRound = r; corrected = false;
-    audio.src = r.preview;
-    audio.load();
+    stopAudio();
+    const ready = decks.findIndex((d) => d.dataset.src === r.preview); // downloaded during the last song?
+    cur = ready >= 0 ? ready : 1 - cur;
+    load(audio.el, r.preview);
+    curRound = r; corrections = 0;
     audioTimer = setTimeout(startPlayback, Math.max(0, r.startAt - serverNow()));
   } else if (s.phase === 'reveal' && s.reveal && prev?.phase !== 'reveal') {
     clearTimeout(stopTimer);
-    stopTimer = setTimeout(() => audio.pause(), Math.max(0, s.reveal.endAt - serverNow()));
+    stopTimer = setTimeout(stopAudio, Math.max(0, s.reveal.endAt - serverNow()));
   } else if (s.phase !== 'round' && s.phase !== 'reveal') {
     clearTimeout(audioTimer);
-    audio.pause();
+    stopAudio();
     curRound = null;
   }
+  if (r?.next && (s.phase === 'round' || s.phase === 'reveal')) load(decks[1 - cur], r.next); // download the next song now
 }
 
 // ------------------------------------------------------------------ sessions
@@ -219,7 +240,7 @@ function myInfo() {
   const name = ($('#name')?.value ?? LS.get('mg_name', '')).trim();
   if (!name) { toast('Enter your name first'); $('#name')?.focus(); return null; }
   LS.set('mg_name', name);
-  return { pid: PID, name, favs: mySongs() };
+  return { pid: PID, name, favs: mySongs }; // a function: reconnects always send the current list
 }
 
 function hostGame() {
@@ -248,8 +269,9 @@ function joinGame(code) {
   session = joinSession({
     code, me: info, onState,
     onStatus: (st) => {
+      clearTimeout(bannerTimer);
       if (st === 'connected') banner('');
-      else if (st === 'reconnecting') banner('Reconnecting to the host…');
+      else if (st === 'reconnecting') bannerTimer = setTimeout(() => banner('Lost the host. Reconnecting…'), 2500); // ignore short blips
       else if (st === 'notfound') { toast(`No game found with code ${code}. Check the code, and make sure the host's screen is on.`, 5000); leave(); }
       else if (st === 'incompatible') { toast('This browser can’t connect. Use Safari or Chrome.'); leave(); }
     },
@@ -261,9 +283,9 @@ function joinGame(code) {
 function leave() {
   session?.close();
   session = null; S = null; isHosting = false; roomCode = null;
-  audio.pause(); clearTimeout(audioTimer); curRound = null;
+  stopAudio(); clearTimeout(audioTimer); curRound = null;
   wakeLock?.release?.(); wakeLock = null;
-  banner('');
+  clearTimeout(bannerTimer); banner('');
   history.replaceState(null, '', appUrl());
   render();
 }
@@ -490,14 +512,26 @@ function updateLobby() {
   $('#startArea').innerHTML = host
     ? `<button id="startBtn" class="btn-primary">Start game ▶</button>
        <p class="center dim small" style="margin-top:10px">You're hosting. Keep this screen open until the game ends.</p>`
-    : `<p class="center dim">Waiting for ${esc(hostName)} to start…</p>`;
+    : `<p class="center dim">Waiting for ${esc(hostName)} to start…</p><p id="link" class="center dim small" style="margin-top:6px"></p>`;
   if (host) $('#startBtn').onclick = () => { unlockAudio(); act({ type: 'start' }); };
+  showLinkInfo();
 }
+
+// Guests: how good is the connection to the host? (helps explain late audio)
+function showLinkInfo() {
+  const el = $('#link'), i = session?.info?.();
+  if (!el || !i) return;
+  const how = { wifi: 'same Wi-Fi', direct: 'direct', relay: 'through a relay (slower)' }[i.route] || 'checking…';
+  el.textContent = i.rtt == null ? 'Connecting…' : `Connection to host: ${how}, ${i.rtt} ms${i.rtt > 250 ? ' (slow)' : ''}`;
+}
+setInterval(showLinkInfo, 2000);
+window.mgInfo = () => session?.info?.(); // for debugging from the console
 
 // ---- game screens
 
 function renderLoading() {
   app.innerHTML = `<div class="spinner"></div><p class="center dim">Picking songs…</p>
+    ${S.round?.busy ? '<p class="center dim small" style="margin-top:8px">Apple limits how fast songs can be looked up. Hang on a few seconds.</p>' : ''}
     ${isHost() ? '<button id="cancel" class="btn-ghost" style="margin-top:20px">Cancel</button>' : ''}`;
   if (isHost()) $('#cancel').onclick = () => act({ type: 'lobby' });
 }
@@ -545,10 +579,13 @@ function renderRound() {
 function renderReveal() {
   const r = S.round, rv = S.reveal, my = me()?.last;
   const res = !my || my.choice == null ? ['bad', '⏱ Too slow'] : my.correct ? ['good', `+${my.points}`] : ['bad', '✗ Nope'];
+  const f = rv.from;
+  const from = !f ? '' : f.chart ? 'From the charts' : f.exact ? `From ${f.name}’s songs` : `By an artist from ${f.name}’s songs`;
   app.innerHTML = `
     <div class="top"><span>Song ${r.n} / ${r.total}</span><span class="dim">${MODES[S.settings.mode][0]}</span></div>
     <div class="art" style="background-image:url('${esc(rv.art)}')"></div>
-    <div class="center"><p class="song-title">${esc(rv.title)}</p><p class="dim">${esc(rv.artist)} · ${esc(rv.album)}</p></div>
+    <div class="center"><p class="song-title">${esc(rv.title)}</p><p class="dim">${esc(rv.artist)} · ${esc(rv.album)}</p>
+      ${from ? `<p class="from">${esc(from)}</p>` : ''}</div>
     <p class="result ${res[0]}">${res[1]}</p>
     <div class="options">${r.options.map((o, i) => `
       <button class="opt c${i} ${i === rv.correct ? 'right' : i === r.myChoice ? 'wrong' : 'faded'}" disabled>

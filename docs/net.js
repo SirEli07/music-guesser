@@ -49,26 +49,41 @@ export function hostSession({ game, me, onReady, onState, onError }) {
   // phones ping every 2 s; a phone that goes quiet (locked, left the app) is marked away
   const beat = setInterval(() => {
     for (const [pid, c] of conns) {
-      if (Date.now() - c.seen > 9000) { conns.delete(pid); c.conn.close(); game.setConnected(pid, false); }
+      if (Date.now() - c.seen > 15000) { conns.delete(pid); c.conn.close(); game.setConnected(pid, false); }
     }
   }, 2000);
 
   open();
-  game.addPlayer(me.pid, me.name, me.favs, onState); // the host plays too
+  game.addPlayer(me.pid, me.name, me.favs(), onState); // the host plays too
 
   return {
     get code() { return code; },
     action: async (msg) => game.action(me.pid, msg),
     serverNow: () => Date.now(),
     wake() { if (peer?.disconnected && !peer.destroyed) peer.reconnect(); },
-    close() { closed = true; clearInterval(beat); for (const c of conns.values()) c.conn.close(); peer?.destroy(); },
+    close() { closed = true; clearInterval(beat); game.stop?.(); for (const c of conns.values()) c.conn.close(); peer?.destroy(); },
   };
+}
+
+// Is this link direct (same Wi-Fi / internet) or bouncing through a relay server? Relays add delay.
+async function routeOf(c) {
+  try {
+    const stats = await c.peerConnection.getStats();
+    let pair = null;
+    stats.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId); });
+    if (!pair) stats.forEach((s) => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
+    const local = pair && stats.get(pair.localCandidateId), remote = pair && stats.get(pair.remoteCandidateId);
+    if (!local || !remote) return '?';
+    if (local.candidateType === 'relay' || remote.candidateType === 'relay') return 'relay';
+    return local.candidateType === 'host' && remote.candidateType === 'host' ? 'wifi' : 'direct';
+  } catch { return '?'; }
 }
 
 // ------------------------------------------------------------------ guest
 
 export function joinSession({ code, me, onState, onStatus }) {
   let conn = null, closed = false, offset = 0, samples = [], reqId = 0, everOpened = false, misses = 0, failAttempt = () => {};
+  let lastHeard = 0, lastRtt = null, route = '?', pings = 0, pongs = 0;
   const pending = new Map();
   const peer = new Peer();
 
@@ -83,15 +98,19 @@ export function joinSession({ code, me, onState, onStatus }) {
     const timeout = setTimeout(() => { if (!c.open) { c.close(); fail(); } }, 8000);
     c.on('open', () => {
       clearTimeout(timeout);
-      everOpened = true; misses = 0;
-      c.send({ t: 'hello', pid: me.pid, name: me.name, favs: me.favs });
+      everOpened = true; misses = 0; lastHeard = Date.now();
+      c.send({ t: 'hello', pid: me.pid, name: me.name, favs: me.favs() });
       onStatus('connected');
       for (let i = 0; i < 6; i++) setTimeout(ping, i * 150); // quick clock sync
+      setTimeout(async () => { route = await routeOf(c); }, 1500);
     });
     c.on('data', (d) => {
+      if (conn === c) lastHeard = Date.now();
       if (d.t === 'state') onState(d.state);
       else if (d.t === 'pong') {
+        pongs++;
         const rtt = Date.now() - d.c;
+        lastRtt = rtt;
         samples = [...samples, { rtt, off: d.s - (d.c + rtt / 2) }].slice(-12);
         offset = samples.reduce((a, b) => (b.rtt < a.rtt ? b : a)).off; // lowest-latency sample is most accurate
       } else if (d.t === 'reply') { pending.get(d.id)?.(d.r); pending.delete(d.id); }
@@ -106,8 +125,19 @@ export function joinSession({ code, me, onState, onStatus }) {
     setTimeout(connect, 1500);
   }
 
-  function ping() { if (conn?.open) conn.send({ t: 'ping', c: Date.now() }); }
-  const pinger = setInterval(ping, 2000);
+  function ping() { if (conn?.open) { pings++; conn.send({ t: 'ping', c: Date.now() }); } }
+  // The host answers every ping. Silence for 6 s means the link died without telling us
+  // (common on iPhones), so drop it and reconnect instead of waiting forever.
+  const pinger = setInterval(() => {
+    ping();
+    if (conn?.open && lastHeard && Date.now() - lastHeard > 6000) {
+      const dead = conn;
+      lastHeard = 0;
+      conn = null;
+      dead.close();
+      retry();
+    }
+  }, 2000);
 
   peer.on('open', connect);
   peer.on('error', (e) => {
@@ -120,6 +150,7 @@ export function joinSession({ code, me, onState, onStatus }) {
   return {
     code,
     serverNow: () => Date.now() + offset,
+    info: () => ({ rtt: lastRtt, route, open: !!conn?.open, pings, pongs, quietMs: lastHeard ? Date.now() - lastHeard : null }),
     action(msg) {
       if (!conn?.open) return Promise.resolve({ ok: false, error: 'Not connected' });
       const id = ++reqId;

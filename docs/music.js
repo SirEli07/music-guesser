@@ -6,27 +6,53 @@ const region = (navigator.language.split('-')[1] || 'us').toLowerCase();
 export const COUNTRY = /^[a-z]{2}$/.test(region) ? region : 'us';
 
 const cache = new Map();
-let lastReq = 0;
+const inflight = new Map();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function getJSON(url, tries = 3) {
-  if (cache.has(url)) return cache.get(url);
-  for (let i = 0; i < tries; i++) {
-    const wait = lastReq + 350 - Date.now();
-    lastReq = Math.max(Date.now(), lastReq + 350);
-    if (wait > 0) await sleep(wait);
-    try {
-      const r = await fetch(url);
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const data = await r.json();
-      cache.set(url, data);
-      return data;
-    } catch (e) {
-      if (i === tries - 1) throw e;
-      await sleep(1500 * (i + 1));
+// Apple refuses requests (HTTP 403) beyond ~20 a minute and then stays strict for a while,
+// so stay under the limit instead of finding it: at most 18 requests in any 60 seconds.
+const WINDOW = 60e3, MAX_PER_WINDOW = 18;
+const sent = [];
+let queue = Promise.resolve();
+export const stats = { requests: 0, refused: 0, waitingSince: 0 };
+function slot() {
+  const turn = queue.then(async () => {
+    for (;;) {
+      while (sent.length && Date.now() - sent[0] > WINDOW) sent.shift();
+      if (sent.length < MAX_PER_WINDOW) { sent.push(Date.now()); return; }
+      stats.waitingSince ||= Date.now();
+      await sleep(sent[0] + WINDOW - Date.now() + 50);
     }
-  }
+  });
+  queue = turn.catch(() => {});
+  return turn.then(() => { stats.waitingSince = 0; });
 }
+
+function getJSON(url, tries = 3) {
+  if (cache.has(url)) return Promise.resolve(cache.get(url));
+  if (inflight.has(url)) return inflight.get(url); // same request already on its way
+  const p = (async () => {
+    for (let i = 0; i < tries; i++) {
+      await slot();
+      stats.requests++;
+      try {
+        const r = await fetch(url);
+        if (r.status === 403 || r.status === 429) { stats.refused++; throw Object.assign(new Error('Apple is busy'), { busy: true }); }
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const data = await r.json();
+        cache.set(url, data);
+        return data;
+      } catch (e) {
+        if (i === tries - 1) throw e;
+        await sleep(e.busy ? 8000 : 1500 * (i + 1));
+      }
+    }
+  })();
+  inflight.set(url, p);
+  p.finally(() => inflight.delete(url));
+  return p;
+}
+const isCached = (url) => cache.has(url);
 
 const itunes = (endpoint, params) =>
   getJSON(`https://itunes.apple.com/${endpoint}?` + new URLSearchParams({ country: COUNTRY, ...params }));
@@ -139,14 +165,27 @@ export async function importPlaylist(text) {
 
 // ---------- song pools
 
-let popular = { at: 0, list: [] };
+// Popular = Apple's overall top songs plus the top songs of the big genres (~500 songs).
+// The overall chart loads first so the game can start; genre charts are added in the background.
+const CHARTS = ['', 14, 18, 6, 21, 15, 20, 17, 12]; // all, pop, hip-hop, country, rock, R&B, alternative, dance, latin
+const popular = { list: [], ids: new Set(), loaded: new Set() };
+async function loadChart(genre) {
+  if (popular.loaded.has(genre)) return;
+  const feed = await getJSON(`https://itunes.apple.com/${COUNTRY}/rss/topsongs/limit=100${genre ? '/genre=' + genre : ''}/json`);
+  const ids = (feed.feed.entry || []).map((e) => e.id.attributes['im:id']).filter((id) => !popular.ids.has(+id));
+  if (ids.length) for (const t of tracks((await itunes('lookup', { id: ids.join(',') })).results)) {
+    if (!popular.ids.has(t.id)) { popular.ids.add(t.id); popular.list.push(t); }
+  }
+  popular.loaded.add(genre);
+}
 export async function popularTracks() {
-  if (popular.list.length && Date.now() - popular.at < 3600e3) return popular.list;
-  const feed = await getJSON(`https://itunes.apple.com/${COUNTRY}/rss/topsongs/limit=100/json`);
-  const ids = feed.feed.entry.map((e) => e.id.attributes['im:id']);
-  const list = tracks((await itunes('lookup', { id: ids.join(',') })).results);
-  popular = { at: Date.now(), list };
-  return list;
+  if (!popular.list.length) await loadChart('');
+  return popular.list;
+}
+let loadingCharts = null;
+export function loadMoreCharts() { // fire and forget; uses spare request budget
+  loadingCharts ||= (async () => { for (const g of CHARTS) { try { await loadChart(g); } catch { /* try next */ } } })();
+  return loadingCharts;
 }
 
 const WORDS = ['love', 'night', 'fire', 'rain', 'heart', 'summer', 'dance', 'road', 'blue', 'gold', 'dream', 'light', 'home',
@@ -167,9 +206,13 @@ export async function randomTrack(used) {
 const artistSongs = async (id) => tracks((await itunes('lookup', { id, entity: 'song', limit: 100 })).results);
 
 // Up to 200 songs credited to this artist (one request, cached). Used both to find a
-// favorite song and as the pool of wrong answers, so a Blend question usually costs 1 request.
+// favorite song and as the pool of wrong answers, so a Blend question usually costs 0–1 requests.
+const poolParams = (name) => ({ term: name, media: 'music', entity: 'song', attribute: 'artistTerm', limit: 200 });
+const poolUrl = (name) => `https://itunes.apple.com/search?` + new URLSearchParams({ country: COUNTRY, ...poolParams(name) });
+export const artistReady = (name) => isCached(poolUrl(name));
+export const prefetchArtist = (name) => artistPool(name).catch(() => {});
 async function artistPool(name) {
-  const res = tracks((await itunes('search', { term: name, media: 'music', entity: 'song', attribute: 'artistTerm', limit: 200 })).results);
+  const res = tracks((await itunes('search', poolParams(name))).results);
   const want = norm(name);
   const credited = (t) => norm(t.artist) === want || t.artist.toLowerCase().split(/\s*(?:,|&|\bx\b|feat\.?|with)\s*/).some((a) => norm(a) === want);
   const real = (t) => !/instrumental|karaoke|sped up|slowed|a cappella|acapella/i.test(t.title);
@@ -179,18 +222,22 @@ async function artistPool(name) {
 
 const sameSong = (a, b) => { const x = baseTitle(a), y = baseTitle(b); return x && y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' ')); };
 
-/** A favorite → { track, pool }. Falls back to another song by the same artist if the exact song isn't on iTunes. */
-export async function resolveFavorite(fav) {
+/**
+ * A favorite → { track, pool, exact }. `exact` is false when the song itself isn't in Apple's
+ * catalog (e.g. brand-new or unreleased) and another song by the same artist was used instead.
+ * `deep` allows one extra search for songs outside the artist's top 200.
+ */
+export async function resolveFavorite(fav, { deep = true } = {}) {
   const pool = await artistPool(fav.artist);
   if (fav.title) {
     let track = pool.find((t) => sameSong(t.title, fav.title));
-    if (!track) { // not in the artist's top results: one targeted search with the cleaned-up title
+    if (!track && deep) {
       const res = tracks((await itunes('search', { term: `${fav.artist} ${baseTitle(fav.title)}`, media: 'music', entity: 'song', limit: 10 })).results);
       track = res.find((t) => sameSong(t.title, fav.title) && norm(t.artist).includes(norm(fav.artist).slice(0, 5)));
     }
-    if (track) return { track, pool };
+    if (track) return { track, pool, exact: true };
   }
-  return pool.length ? { track: pick(pool.slice(0, 40)), pool } : null;
+  return pool.length ? { track: pick(pool.slice(0, 40)), pool, exact: !fav.title } : null;
 }
 
 // ---------- questions: the answer + 3 songs by the same artist (topped up with same-genre songs)

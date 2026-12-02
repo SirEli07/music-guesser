@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js?v=3';
+import * as music from './music.js?v=5';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
@@ -12,8 +12,33 @@ export class Game {
     this.hostId = null;
     this.settings = { mode: 'popular', guessTime: 15, rounds: 10 };
     this.message = null;
+    this.recent = loadRecent(); // songs played in recent games on this phone, to avoid repeats
     this.reset();
+    this.warmLoop();
   }
+
+  // While the lobby is open (and slowly during games), look up the artists in everyone's
+  // song lists ahead of time, using spare request budget. Later Blend questions then need no lookups.
+  async warmLoop() {
+    let turn = 0;
+    while (!this.stopped) {
+      await sleep(this.phase === 'lobby' ? 3500 : 9000);
+      if (this.phase !== 'lobby' && this.ready.length < 2) continue; // game prep comes first
+      const fans = [...this.players.values()].filter((p) => p.favs.length).sort((a, b) => a.order - b.order);
+      for (let i = 0; i < fans.length; i++) {
+        const p = fans[(turn + i) % fans.length];
+        const counts = new Map();
+        for (const f of p.favs) if (!music.artistReady(f.artist)) counts.set(f.artist, (counts.get(f.artist) || 0) + 1);
+        if (!counts.size) continue;
+        const artist = [...counts].sort((a, b) => b[1] - a[1])[0][0]; // their most-listed artist first
+        await music.prefetchArtist(artist);
+        break;
+      }
+      turn++;
+    }
+  }
+
+  stop() { this.stopped = true; this.reset(); }
 
   reset() {
     this.gen = Math.random(); // invalidates timers / song prep from an older match
@@ -67,6 +92,7 @@ export class Game {
         if (!isHost || this.phase !== 'lobby') break;
         const s = msg.settings || {};
         if (MODES.includes(s.mode)) this.settings.mode = s.mode;
+        if (s.mode === 'popular') music.loadMoreCharts();
         if (s.guessTime) this.settings.guessTime = clamp(+s.guessTime, 5, 30);
         if (s.rounds) this.settings.rounds = clamp(+s.rounds, 3, 30);
         this.broadcast();
@@ -82,6 +108,7 @@ export class Game {
         this.phase = 'loading';
         this.message = null;
         this.prepLoop(this.gen);
+        if (this.settings.mode === 'popular') music.loadMoreCharts();
         this.broadcast();
         return { ok: true };
 
@@ -108,21 +135,22 @@ export class Game {
     return { ok: false };
   }
 
-  // ---- song preparation: keep up to 2 questions ready ahead of time
+  // ---- song preparation: keep up to 3 questions ready ahead of time
 
   async prepLoop(gen) {
     let failures = 0;
     while (gen === this.gen && !['lobby', 'final'].includes(this.phase)) {
-      if (this.ready.length >= 2 || this.prepared >= this.settings.rounds) { await sleep(400); continue; }
+      if (this.ready.length >= 3 || this.prepared >= this.settings.rounds) { await sleep(400); continue; }
       try {
         let pick;
         try { pick = await this.pickAnswer(); }
         catch (e) { // Blend couldn't find a playable favorite: use a chart song rather than stalling
           if (this.settings.mode !== 'blend') throw e;
           console.warn('blend fallback to popular', e);
-          pick = { answer: await this.popularAnswer() };
+          pick = { answer: await this.popularAnswer(), from: { chart: true } };
         }
         const q = await music.makeQuestion(pick.answer, pick.pool);
+        q.from = pick.from || null;
         if (gen !== this.gen) return;
         this.used.add(q.answer.id);
         this.ready.push(q);
@@ -143,25 +171,35 @@ export class Game {
   }
 
   async popularAnswer() {
-    const pool = (await music.popularTracks()).filter((t) => !this.used.has(t.id));
+    const all = (await music.popularTracks()).filter((t) => !this.used.has(t.id));
+    const fresh = all.filter((t) => !this.recent.has(t.id)); // skip songs from recent games when possible
+    const pool = fresh.length >= 15 ? fresh : all;
     return pool[Math.floor(Math.random() * pool.length)];
   }
 
-  /** → { answer, pool? } where pool is a list of songs by the same artist (for wrong answers) */
+  /** → { answer, pool?, from? } — pool is songs by the same artist (for wrong answers) */
   async pickAnswer() {
     const used = this.used;
     if (this.settings.mode === 'popular') return { answer: await this.popularAnswer() };
-    if (this.settings.mode === 'random') return { answer: await music.randomTrack(used) };
+    if (this.settings.mode === 'random') return { answer: await music.randomTrack(new Set([...used, ...this.recent])) };
     // blend: take turns between players who added songs
     const fans = [...this.players.values()].filter((p) => p.favs.length).sort((a, b) => a.order - b.order);
     const k = this.prepared % fans.length;
     for (let i = 0; i < fans.length; i++) {
-      const favs = [...fans[(k + i) % fans.length].favs].sort(() => Math.random() - 0.5).slice(0, 4);
-      for (const fav of favs) {
+      const p = fans[(k + i) % fans.length];
+      const shuffled = [...p.favs].sort(() => Math.random() - 0.5);
+      // artists already looked up cost nothing, so try those first; allow at most 2 new lookups
+      const order = [...shuffled.filter((f) => music.artistReady(f.artist)), ...shuffled.filter((f) => !music.artistReady(f.artist))].slice(0, 12);
+      let fallback = null, lookups = 0;
+      for (const fav of order) {
+        if (!music.artistReady(fav.artist) && ++lookups > 2) break;
         let r = null;
-        try { r = await music.resolveFavorite(fav); } catch (e) { console.warn('resolve failed', fav, e); }
-        if (r && !used.has(r.track.id)) return { answer: r.track, pool: r.pool };
+        try { r = await music.resolveFavorite(fav, { deep: false }); } catch (e) { console.warn('resolve failed', fav, e); }
+        if (!r || used.has(r.track.id)) continue;
+        if (r.exact) return { answer: r.track, pool: r.pool, from: { name: p.name, exact: true } };
+        fallback ||= { answer: r.track, pool: r.pool, from: { name: p.name, exact: false } };
       }
+      if (fallback) return fallback; // none of the tried songs are in Apple's catalog: a song by one of their artists
     }
     throw new Error('no playable favorites');
   }
@@ -171,6 +209,7 @@ export class Game {
   beginRound() {
     this.q = this.ready.shift();
     this.roundN++;
+    rememberRecent(this.recent, this.q.answer.id);
     this.phase = 'round';
     this.startAt = Date.now() + COUNTDOWN_MS;
     this.deadline = this.startAt + this.settings.guessTime * 1000;
@@ -219,13 +258,14 @@ export class Game {
       s.round = {
         n: this.roundN, total: this.settings.rounds, preview: this.q.answer.preview, options: this.q.options,
         startAt: this.startAt, deadline: this.deadline, myChoice: p.answer ? p.answer.choice : null, guessTime: this.settings.guessTime,
+        next: this.ready[0]?.answer.preview || null, // phones start downloading the next song early
       };
     }
     if (this.phase === 'reveal') {
       const a = this.q.answer;
-      s.reveal = { correct: this.q.correct, title: a.title, artist: a.artist, album: a.album, art: a.art, endAt: this.revealEnd };
+      s.reveal = { correct: this.q.correct, title: a.title, artist: a.artist, album: a.album, art: a.art, endAt: this.revealEnd, from: this.q.from };
     }
-    if (this.phase === 'loading') s.round = { n: this.roundN, total: this.settings.rounds };
+    if (this.phase === 'loading') s.round = { n: this.roundN, total: this.settings.rounds, busy: !!music.stats.waitingSince };
     return s;
   }
 
@@ -238,6 +278,14 @@ function cleanFavs(favs) {
   return (Array.isArray(favs) ? favs : []).slice(0, 1000).map((f) => ({
     artist: String(f?.artist || '').trim().slice(0, 80), title: String(f?.title || '').trim().slice(0, 120),
   })).filter((f) => f.artist);
+}
+function loadRecent() {
+  try { return new Set(JSON.parse(localStorage.getItem('mg_recent')) || []); } catch { return new Set(); }
+}
+function rememberRecent(set, id) {
+  set.delete(id); set.add(id);
+  const list = [...set].slice(-200);
+  try { localStorage.setItem('mg_recent', JSON.stringify(list)); } catch { /* storage full */ }
 }
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v || a));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
