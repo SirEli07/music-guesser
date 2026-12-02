@@ -60,6 +60,83 @@ export async function search(term) {
   };
 }
 
+// ---------- playlist links (Spotify / Apple Music), no login needed
+// The playlist's public web page lists its songs. Browsers can't read other sites' pages
+// directly, so it is fetched through a free public relay (several, in case one is down).
+
+const RELAYS = [ // [address, how to unwrap the reply, extra headers]
+  [(u) => `https://r.jina.ai/${u}`, (body) => body, { 'X-Return-Format': 'html' }],
+  [(u) => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}`, (body) => JSON.parse(body).contents || ''],
+  [(u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`, (body) => body],
+  [(u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`, (body) => body],
+];
+
+async function fetchPage(url) {
+  let lastErr;
+  for (const [relay, unwrap, headers] of RELAYS) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      const r = await fetch(relay(url), { signal: ctrl.signal, headers: headers || {} });
+      clearTimeout(timer);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const html = unwrap(await r.text());
+      if (html.length > 1000) return html;
+      throw new Error('empty page');
+    } catch (e) { lastErr = e; }
+  }
+  throw new Error("Couldn't load that link right now (" + (lastErr?.message || 'network') + '). Try again in a minute.');
+}
+
+// every object anywhere in `data` that passes `test`
+function collect(data, test, out = []) {
+  if (Array.isArray(data)) data.forEach((x) => collect(x, test, out));
+  else if (data && typeof data === 'object') { if (test(data)) out.push(data); Object.values(data).forEach((x) => collect(x, test, out)); }
+  return out;
+}
+const scriptJSON = (html, re) => { const m = html.match(re); try { return m ? JSON.parse(m[1]) : null; } catch { return null; } };
+
+export function parsePlaylistLink(text) {
+  const url = (String(text).match(/https?:\/\/\S+/) || [])[0];
+  if (!url) return null;
+  const sp = url.match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:embed\/)?(playlist|album|artist)\/([A-Za-z0-9]+)/);
+  if (sp) return { service: 'spotify', page: `https://open.spotify.com/embed/${sp[1]}/${sp[2]}` };
+  if (/spotify\.link\/|spotify\.app\.link\//.test(url)) return { service: 'spotify', page: url, short: true };
+  if (/music\.apple\.com\/.+\/(playlist|album)\//.test(url)) return { service: 'apple', page: url.split('?')[0] };
+  return null;
+}
+
+export async function importPlaylist(text) {
+  let link = parsePlaylistLink(text);
+  if (!link) throw new Error('Paste a Spotify or Apple Music playlist link.');
+  let html = await fetchPage(link.page);
+  if (link.short) { // spotify.link/… short links: find the real playlist address in the page
+    const real = parsePlaylistLink((html.match(/https:\/\/open\.spotify\.com\/[^"'\s<>]+/) || [])[0] || '');
+    if (!real || real.short) throw new Error("Couldn't open that Spotify link. Try “Copy link” again.");
+    link = real;
+    html = await fetchPage(link.page);
+  }
+  let songs = [];
+  if (link.service === 'spotify') {
+    const data = scriptJSON(html, /<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s);
+    songs = collect(data, (o) => typeof o.uri === 'string' && o.uri.startsWith('spotify:track:') && o.title && o.subtitle)
+      .map((t) => ({ title: t.title, artist: t.subtitle.split(',')[0].trim() }));
+  } else {
+    const data = scriptJSON(html, /<script[^>]*id="serialized-server-data"[^>]*>(.*?)<\/script>/s);
+    songs = collect(data, (o) => typeof o.title === 'string' && typeof o.artistName === 'string')
+      .map((t) => ({ title: t.title, artist: t.artistName }));
+    if (!songs.length) { // fallback: structured data block
+      const ld = scriptJSON(html, /<script[^>]*type="application\/ld\+json"[^>]*>(.*?)<\/script>/s);
+      const by = ld?.byArtist?.name || '';
+      songs = (ld?.track || []).map((t) => ({ title: t.name, artist: t.byArtist?.name || by })).filter((t) => t.artist);
+    }
+  }
+  const seen = new Set();
+  songs = songs.filter((s) => { const k = (s.title + '|' + s.artist).toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+  if (!songs.length) throw new Error("That playlist looks empty or private. Make sure it's shared publicly.");
+  return { service: link.service, songs };
+}
+
 // ---------- song pools
 
 let popular = { at: 0, list: [] };

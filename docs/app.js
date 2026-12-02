@@ -5,9 +5,10 @@ import * as music from './music.js';
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
 const SHORTCUT_NAME = 'Music Guesser';
-const SHORTCUT_URL = './Music%20Guesser.shortcut'; // or paste an iCloud link to the shortcut here
-// Optional Spotify login: create an app at developer.spotify.com and paste its Client ID here.
-const SPOTIFY_CLIENT_ID = '';
+// An iCloud link (https://www.icloud.com/shortcuts/…) installs in one tap. Until one is set, the
+// signed file is downloaded instead and opened from Safari's downloads.
+const SHORTCUT_ICLOUD = '';
+const SHORTCUT_URL = SHORTCUT_ICLOUD || './Music%20Guesser.shortcut';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -109,38 +110,42 @@ function importApple(text) {
 async function pasteSongs() {
   try {
     const text = await navigator.clipboard.readText();
+    if (music.parsePlaylistLink(text)) return importLink(text);
     if (importApple(text)) return;
   } catch { /* clipboard blocked: show the manual box */ }
   $('#pasteBox').hidden = false;
   $('#pasteArea').focus();
 }
 
-// Optional Spotify login (Authorization Code + PKCE, no server needed)
-async function spotifyConnect() {
-  const verifier = randStr(64);
-  LS.set('mg_sp_verifier', verifier);
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-  const challenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
-    client_id: SPOTIFY_CLIENT_ID, response_type: 'code', redirect_uri: appUrl(), state: 'spotify',
-    code_challenge_method: 'S256', code_challenge: challenge, scope: 'user-top-read user-library-read',
-  });
-}
-async function spotifyFinish(code) {
-  history.replaceState(null, '', appUrl());
+// Playlist link import (Spotify or Apple Music). No login: reads the playlist's public page.
+let importing = false;
+async function importLink(text) {
+  if (importing) return;
+  if (!music.parsePlaylistLink(text)) { toast('That isn’t a Spotify or Apple Music playlist link.'); return; }
+  importing = true;
+  updateSongs();
   try {
-    const tok = await fetch('https://accounts.spotify.com/api/token', {
-      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ client_id: SPOTIFY_CLIENT_ID, grant_type: 'authorization_code', code, redirect_uri: appUrl(), code_verifier: LS.get('mg_sp_verifier', '') }),
-    }).then((r) => r.json());
-    if (!tok.access_token) throw new Error(tok.error_description || 'login failed');
-    const get = (u) => fetch('https://api.spotify.com/v1/' + u, { headers: { Authorization: 'Bearer ' + tok.access_token } }).then((r) => r.json());
-    const lists = await Promise.all([get('me/top/tracks?limit=50&time_range=short_term'), get('me/top/tracks?limit=50&time_range=medium_term'), get('me/tracks?limit=50')]);
-    const songs = lists.flatMap((l) => (l.items || []).map((it) => it.track || it)).filter((t) => t?.name)
-      .map((t) => ({ title: t.name, artist: t.artists?.[0]?.name || '', src: 'spotify' }));
-    saveSongs([...mySongs().filter((s) => s.src !== 'spotify'), ...songs]);
-    toast(`Added ${songs.length} songs from Spotify 🎉`);
-  } catch (e) { toast('Spotify: ' + e.message, 4000); }
+    const { service, songs } = await music.importPlaylist(text);
+    const src = service === 'spotify' ? 'spotify' : 'applelist';
+    saveSongs([...mySongs(), ...songs.map((s) => ({ ...s, src }))]);
+    toast(`Added ${songs.length} songs from ${service === 'spotify' ? 'Spotify' : 'Apple Music'} 🎉`);
+    $('#linkBox').hidden = true;
+  } catch (e) {
+    toast(e.message, 5000);
+    $('#linkBox').hidden = false;
+  } finally {
+    importing = false;
+    updateSongs();
+  }
+}
+
+async function pasteLink() {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (music.parsePlaylistLink(text)) return importLink(text);
+  } catch { /* clipboard blocked */ }
+  $('#linkBox').hidden = false;
+  $('#linkIn').focus();
 }
 
 // ------------------------------------------------------------------ audio (all phones play in unison)
@@ -320,23 +325,44 @@ function buildConnecting() {
 
 function buildSongs() {
   const inGame = !!session;
+  const getSc = SHORTCUT_ICLOUD
+    ? `<a class="btn-link" href="${SHORTCUT_ICLOUD}">Get the shortcut</a> <span class="dim small">one time. Tap “Add Shortcut”.</span>`
+    : `<a class="btn-link" href="${SHORTCUT_URL}" download="Music Guesser.shortcut">Get the shortcut</a>
+       <span class="dim small">one time. Tap <b>Download</b>, then the ⬇︎ in Safari’s address bar, then the file → “Add Shortcut”.</span>`;
   app.innerHTML = `
     <div class="top"><h1>My songs</h1><button id="done">Done</button></div>
-    <p class="dim small">In <b>Blend</b> mode, answers come from these.</p>
+    <p class="dim small">In <b>Blend</b> mode, answers come from these.${inGame ? ' <b>Hosts:</b> add songs before starting. Leaving the app pauses the game.' : ''}</p>
+    <div class="card">
+      <h2>Spotify <span class="free">free</span></h2>
+      <p id="spStatus" class="small"></p>
+      <ol class="steps">
+        <li>In Spotify, open a playlist of songs you love. <span class="dim small">Try <b>On Repeat</b>, <b>Your Top Songs 2025</b>, or your own.</span></li>
+        <li>Tap <b>⋯</b> → <b>Share</b> → <b>Copy link</b>.</li>
+        <li><button class="btn-spotify paste-link">Paste playlist link</button></li>
+      </ol>
+    </div>
+    <div id="linkBox" class="card" hidden>
+      <p class="dim small">Long-press the box and tap <b>Paste</b>:</p>
+      <div class="row" style="margin-top:8px"><input id="linkIn" type="text" placeholder="https://open.spotify.com/playlist/…" autocomplete="off"><button id="linkGo">Add</button></div>
+    </div>
     <div class="card">
       <h2>Apple Music <span class="free">free</span></h2>
       <p id="appleStatus" class="small"></p>
-      <ol class="steps">
-        <li><a class="btn-link" href="${SHORTCUT_URL}">Get the shortcut</a> <span class="dim small">one time only. Tap “Add Shortcut”.</span></li>
-        <li><a class="btn-link" id="runSc" href="shortcuts://run-shortcut?name=${encodeURIComponent(SHORTCUT_NAME)}">Run it</a> <span class="dim small">copies your most-played songs${inGame ? '. <b>Hosts:</b> do this before starting a game' : ''}</span></li>
-        <li><button id="paste" class="btn-apple">Paste my songs</button></li>
-      </ol>
-      <div id="pasteBox" hidden>
-        <p class="dim small">Long-press below and tap <b>Paste</b>:</p>
-        <textarea id="pasteArea" rows="3" placeholder="Paste here"></textarea>
-      </div>
+      <p class="small" style="margin-top:10px"><b>Quickest:</b> on a playlist (like <b>Replay 2025</b>), tap <b>⋯</b> → <b>Share</b> → <b>Copy link</b>.</p>
+      <button class="btn-apple paste-link" style="margin-top:10px">Paste playlist link</button>
+      <details class="more">
+        <summary>Or use your most-played songs</summary>
+        <ol class="steps">
+          <li>${getSc}</li>
+          <li><a class="btn-link" id="runSc" href="shortcuts://run-shortcut?name=${encodeURIComponent(SHORTCUT_NAME)}">Run it</a> <span class="dim small">copies your most-played songs</span></li>
+          <li><button id="paste" class="btn-apple">Paste my songs</button></li>
+        </ol>
+        <div id="pasteBox" hidden>
+          <p class="dim small">Long-press below and tap <b>Paste</b>:</p>
+          <textarea id="pasteArea" rows="3" placeholder="Paste here"></textarea>
+        </div>
+      </details>
     </div>
-    ${SPOTIFY_CLIENT_ID ? `<div class="card"><h2>Spotify</h2><p id="spStatus" class="small"></p><button id="spBtn" class="btn-spotify" style="width:100%">Connect Spotify</button></div>` : ''}
     <div class="card">
       <h2>Search songs or artists</h2>
       <input id="q" type="search" placeholder="e.g. Taylor Swift, Mr. Brightside" autocomplete="off">
@@ -347,7 +373,10 @@ function buildSongs() {
   $('#runSc').onclick = () => { awaitingPaste = true; };
   $('#paste').onclick = pasteSongs;
   $('#pasteArea').oninput = (e) => { if (importApple(e.target.value)) { e.target.value = ''; $('#pasteBox').hidden = true; } };
-  if ($('#spBtn')) $('#spBtn').onclick = spotifyConnect;
+  app.querySelectorAll('.paste-link').forEach((b) => b.onclick = pasteLink);
+  $('#linkGo').onclick = () => importLink($('#linkIn').value);
+  $('#linkIn').onkeydown = (e) => { if (e.key === 'Enter') importLink($('#linkIn').value); };
+  $('#linkIn').onpaste = () => setTimeout(() => importLink($('#linkIn').value), 0);
   let timer, seq = 0;
   $('#q').oninput = (e) => {
     clearTimeout(timer);
@@ -381,14 +410,18 @@ function showResults({ artists, songs }) {
 }
 
 function updateSongs() {
-  const apple = songsFrom('apple').length, sp = songsFrom('spotify').length;
-  $('#appleStatus').innerHTML = apple
-    ? `✓ ${apple} songs imported <button class="link" id="rmApple">remove</button>`
-    : awaitingPaste ? '<b>Back from Shortcuts?</b> Tap “Paste my songs”.' : '<span class="dim">Uses the songs you play most.</span>';
-  if ($('#rmApple')) $('#rmApple').onclick = () => saveSongs(mySongs().filter((s) => s.src !== 'apple'));
+  const isApple = (s) => s.src === 'apple' || s.src === 'applelist';
+  const apple = mySongs().filter(isApple).length, sp = songsFrom('spotify').length;
+  const loading = importing ? '<span class="dim">Loading playlist… (can take ~10 s)</span>' : '';
+  $('#appleStatus').innerHTML = loading || (apple
+    ? `✓ ${apple} songs added <button class="link" id="rmApple">remove</button>`
+    : awaitingPaste ? '<b>Back from Shortcuts?</b> Open “Or use your most-played songs” and tap “Paste my songs”.' : '');
+  if ($('#rmApple')) $('#rmApple').onclick = () => saveSongs(mySongs().filter((s) => !isApple(s)));
   $('#paste').classList.toggle('pulse', awaitingPaste);
-  if ($('#spStatus')) $('#spStatus').innerHTML = sp ? `✓ ${sp} songs <button class="link" id="rmSp">remove</button>` : '';
+  if (awaitingPaste) $('details.more').open = true;
+  $('#spStatus').innerHTML = loading || (sp ? `✓ ${sp} songs added <button class="link" id="rmSp">remove</button>` : '');
   if ($('#rmSp')) $('#rmSp').onclick = () => saveSongs(mySongs().filter((s) => s.src !== 'spotify'));
+  app.querySelectorAll('.paste-link').forEach((b) => { b.disabled = importing; });
   const picked = mySongs().map((s, i) => ({ ...s, i })).filter((s) => s.src === 'search');
   $('#added').innerHTML = picked.map((s) => `<span class="chip">${esc(s.title ? `${s.title} · ${s.artist}` : s.artist)}<button data-i="${s.i}">×</button></span>`).join('');
   $('#added').querySelectorAll('button').forEach((b) => b.onclick = () => { const l = mySongs(); l.splice(+b.dataset.i, 1); saveSongs(l); });
@@ -561,8 +594,5 @@ window.addEventListener('hashchange', () => { if (!session && screen === 'home')
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 
-const qs = new URLSearchParams(location.search);
-if (qs.get('state') === 'spotify' && qs.get('code')) { overlay = 'songs'; spotifyFinish(qs.get('code')); }
-else if (qs.get('error')) history.replaceState(null, '', appUrl());
 if (!window.Peer) toast("Couldn't load the connection library. Check your internet connection.", 6000);
 render();

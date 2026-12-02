@@ -20,9 +20,11 @@ The host picks the mode, guess time (5–30 s) and number of songs.
 ## Adding your songs (for Blend)
 
 Tap **My songs**:
-- **Apple Music, free:** tap *Get the shortcut* (one time only, then tap "Add Shortcut"), then *Run it*, come back and tap *Paste my songs*.
-  The shortcut reads your most-played songs on your phone, so no developer account or sign-in is needed.
-- **Anyone (Spotify users too):** search for songs or artists and tap ＋.
+- **Spotify or Apple Music, free and no sign-in:** on any playlist or album tap **⋯ → Share → Copy link**, then tap *Paste playlist link*.
+  Good picks are Spotify's *On Repeat* / *Your Top Songs 2025* or Apple Music's *Replay 2025*. The playlist's public page is read through a
+  free relay ([r.jina.ai](https://jina.ai/reader), with backups), because browsers can't read Spotify or Apple pages directly.
+- **Apple Music most-played:** an optional iOS Shortcut reads your most-played songs on the phone itself.
+- **Anyone:** search for songs or artists and tap ＋.
 
 ## How it works
 
@@ -42,4 +44,5 @@ There's no build step: edit the files in `docs/` and push. To preview on a compu
 - `tools/make_icons.py` regenerates the app icons.
 - `tools/make_shortcut.py` rebuilds the Apple Music shortcut. Sign it on a Mac with
   `shortcuts sign -m anyone -i build/unsigned.shortcut -o "docs/Music Guesser.shortcut"`.
-- Optional Spotify sign-in: paste a Spotify app Client ID into `SPOTIFY_CLIENT_ID` in `docs/app.js`. Spotify only allows accounts you list in its developer dashboard, which is why song search is the default.
+- One-tap shortcut install: on an iPhone that has the shortcut, open Shortcuts, long-press it → **Share → Copy iCloud Link**, and paste the link into `SHORTCUT_ICLOUD` in `docs/app.js`.
+  Until then, the button downloads the signed file instead.
