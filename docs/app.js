@@ -1,10 +1,10 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js?v=7';
-import { hostSession, joinSession, cleanCode } from './net.js?v=7';
-import * as music from './music.js?v=7';
+import { Game } from './game.js?v=8';
+import { hostSession, joinSession, cleanCode } from './net.js?v=8';
+import * as music from './music.js?v=8';
 
 // Shown faintly at the bottom of every screen. Bump with every release (also the ?v= tags and sw.js cache name).
-const VERSION = 7;
+const VERSION = 8;
 document.getElementById('ver').textContent = 'v' + VERSION;
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).

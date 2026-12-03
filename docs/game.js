@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js?v=7';
+import * as music from './music.js?v=8';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
@@ -22,7 +22,7 @@ export class Game {
   async warmLoop() {
     let turn = 0;
     while (!this.stopped) {
-      await sleep(this.phase === 'lobby' ? 3500 : 9000);
+      await sleep(this.phase === 'lobby' ? 4000 : 9000); // music.prefetchArtist itself keeps half of Apple's limit free
       if (this.phase !== 'lobby' && this.ready.length < 2) continue; // game prep comes first
       const fans = [...this.players.values()].filter((p) => p.favs.length).sort((a, b) => a.order - b.order);
       for (let i = 0; i < fans.length; i++) {

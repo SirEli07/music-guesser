@@ -210,7 +210,16 @@ const artistSongs = async (id) => tracks((await itunes('lookup', { id, entity: '
 const poolParams = (name) => ({ term: name, media: 'music', entity: 'song', attribute: 'artistTerm', limit: 200 });
 const poolUrl = (name) => `https://itunes.apple.com/search?` + new URLSearchParams({ country: COUNTRY, ...poolParams(name) });
 export const artistReady = (name) => isCached(poolUrl(name));
-export const prefetchArtist = (name) => artistPool(name).catch(() => {});
+// Background lookups (lobby warm-up) may only use half the per-minute budget, so a game that
+// starts right away always has room for its own lookups. Returns false when it held back.
+const SPARE = MAX_PER_WINDOW / 2;
+function usedThisWindow() { while (sent.length && Date.now() - sent[0] > WINDOW) sent.shift(); return sent.length; }
+export async function prefetchArtist(name) {
+  if (artistReady(name)) return true;
+  if (usedThisWindow() >= SPARE || stats.waitingSince || inflight.size) return false;
+  await artistPool(name).catch(() => {});
+  return true;
+}
 async function artistPool(name) {
   const res = tracks((await itunes('search', poolParams(name))).results);
   const want = norm(name);
