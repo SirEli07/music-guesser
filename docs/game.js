@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js?v=11';
+import * as music from './music.js?v=12';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
@@ -13,6 +13,7 @@ export class Game {
     this.settings = { mode: 'popular', guessTime: 15, rounds: 10 };
     this.message = null;
     this.recent = loadRecent(); // songs played in recent games on this phone, to avoid repeats
+    this.decks = new Map();     // pid -> this session's shuffled order of that player's songs (Blend)
     this.reset();
     this.warmLoop();
   }
@@ -27,10 +28,9 @@ export class Game {
       const fans = [...this.players.values()].filter((p) => p.favs.length).sort((a, b) => a.order - b.order);
       for (let i = 0; i < fans.length; i++) {
         const p = fans[(turn + i) % fans.length];
-        const counts = new Map();
-        for (const f of p.favs) if (!music.artistTried(f.artist)) counts.set(f.artist, (counts.get(f.artist) || 0) + 1);
-        if (!counts.size) continue;
-        const artist = [...counts].sort((a, b) => b[1] - a[1])[0][0]; // their most-listed artist first
+        const upcoming = this.deckFor(p).find((f) => !music.artistTried(f.artist)); // the next songs this player's deck will deal
+        if (!upcoming) continue;
+        const artist = upcoming.artist;
         try { if (await music.prefetchArtist(artist) && this.phase === 'lobby') this.broadcast(); } // update the readiness bar
         catch (e) { console.warn('warm-up', e); } // never let one bad lookup stop the warm-up
         break;
@@ -191,23 +191,49 @@ export class Game {
     const k = this.prepared % fans.length;
     for (let i = 0; i < fans.length; i++) {
       const p = fans[(k + i) % fans.length];
-      const shuffled = [...p.favs].filter((f) => music.artistReady(f.artist) || !music.artistTried(f.artist)).sort(() => Math.random() - 0.5); // skip artists Apple couldn't find
-      // artists already looked up cost nothing, so try those first; allow at most 2 new lookups
-      const order = [...shuffled.filter((f) => music.artistReady(f.artist)), ...shuffled.filter((f) => !music.artistReady(f.artist))].slice(0, 12);
-      // budget: up to 3 new artist lookups and 2 targeted song searches per question (Apple allows ~18/min)
-      let fallback = null, lookups = 0, deep = 0;
+      const deck = this.deckFor(p);
+      // look at the next 12 cards of this player's shuffled deck (skipping artists Apple couldn't find);
+      // artists already looked up cost nothing, so those go first; at most 3 new lookups
+      const next = deck.filter((f) => music.artistReady(f.artist) || !music.artistTried(f.artist)).slice(0, 12);
+      const order = [...next.filter((f) => music.artistReady(f.artist)), ...next.filter((f) => !music.artistReady(f.artist))];
+      // preference: their exact song > a song by their artist > the same but played in a recent game
+      let fallback = null, stale = null, lookups = 0, deep = 0;
       for (const fav of order) {
         if (!music.artistReady(fav.artist) && ++lookups > 3) break;
         let r = null;
         try { r = await music.resolveFavorite(fav, { deep: !!fav.title && deep < 2 }); } catch (e) { console.warn('resolve failed', fav, e); }
         if (r?.searched) deep++;
-        if (!r || used.has(r.track.id)) continue;
-        if (r.exact) return { answer: r.track, pool: r.pool, from: { name: p.name, exact: true } };
-        fallback ||= { answer: r.track, pool: r.pool, from: { name: p.name, exact: false } };
+        if (!r || used.has(r.track.id)) { toBottom(deck, fav); continue; }
+        const pick = { answer: r.track, pool: r.pool, from: { name: p.name, exact: r.exact }, fav };
+        if (this.recent.has(r.track.id)) { if (!stale || (r.exact && !stale.from.exact)) stale = pick; toBottom(deck, fav); continue; }
+        if (r.exact) return this.played(deck, pick);
+        fallback ||= pick;
       }
-      if (fallback) return fallback; // none of the tried songs are in Apple's catalog: a song by one of their artists
+      if (fallback || stale) return this.played(deck, fallback || stale);
     }
     throw new Error('no playable favorites');
+  }
+
+  // Each player's songs as a deck, shuffled fresh every session. Songs played in recent games go to the
+  // bottom, and a played card leaves the deck, so nothing repeats until the deck runs out (even across
+  // "Play again"). The lobby looks up artists in deck order, so the first questions need no waiting.
+  deckFor(p) {
+    let d = this.decks.get(p.id);
+    if (!d || d.src !== p.favs) {
+      const recent = loadRecentFavs(), fresh = [], old = [];
+      for (const f of p.favs) (recent.has(favKey(f)) ? old : fresh).push(f);
+      d = { src: p.favs, list: [...shuffle(fresh), ...shuffle(old)] };
+      this.decks.set(p.id, d);
+    }
+    if (!d.list.length) d.list = shuffle([...p.favs]); // played them all: reshuffle
+    return d.list;
+  }
+
+  played(deck, pick) {
+    const i = deck.indexOf(pick.fav);
+    if (i >= 0) deck.splice(i, 1);
+    rememberFav(pick.fav);
+    return pick;
   }
 
   // ---- round flow
@@ -305,6 +331,17 @@ function cleanFavs(favs) {
   return (Array.isArray(favs) ? favs : []).slice(0, 1000).map((f) => ({
     artist: String(f?.artist || '').trim().slice(0, 80), title: String(f?.title || '').trim().slice(0, 120),
   })).filter((f) => f.artist);
+}
+const shuffle = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const toBottom = (deck, card) => { const i = deck.indexOf(card); if (i >= 0) deck.push(deck.splice(i, 1)[0]); };
+const favKey = (f) => (f.artist + '|' + f.title).toLowerCase();
+function loadRecentFavs() {
+  try { return new Set(JSON.parse(localStorage.getItem('mg_recent_favs')) || []); } catch { return new Set(); }
+}
+function rememberFav(f) {
+  const set = loadRecentFavs(), k = favKey(f);
+  set.delete(k); set.add(k);
+  try { localStorage.setItem('mg_recent_favs', JSON.stringify([...set].slice(-400))); } catch { /* storage full */ }
 }
 function loadRecent() {
   try { return new Set(JSON.parse(localStorage.getItem('mg_recent')) || []); } catch { return new Set(); }

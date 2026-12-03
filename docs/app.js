@@ -1,10 +1,10 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js?v=11';
-import { hostSession, joinSession, cleanCode } from './net.js?v=11';
-import * as music from './music.js?v=11';
+import { Game } from './game.js?v=12';
+import { hostSession, joinSession, cleanCode } from './net.js?v=12';
+import * as music from './music.js?v=12';
 
 // Shown faintly at the bottom of every screen. Bump with every release (also the ?v= tags and sw.js cache name).
-const VERSION = 11;
+const VERSION = 12;
 document.getElementById('ver').textContent = 'v' + VERSION;
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
@@ -137,20 +137,22 @@ async function importLink(text) {
     $('#linkBox').hidden = true;
   } catch (e) {
     toast(e.message, 5000);
-    $('#linkBox').hidden = false;
   } finally {
     importing = false;
     updateSongs();
   }
 }
 
+// iPhones always confirm clipboard reads with their own small "Paste" bubble (a privacy rule no
+// website can skip), so this is our button + Apple's bubble. Only fall back to a paste box when
+// the clipboard can't be read at all, not when the bubble was dismissed.
 async function pasteLink() {
-  try {
-    const text = await navigator.clipboard.readText();
-    if (music.parsePlaylistLink(text)) return importLink(text);
-  } catch { /* clipboard blocked */ }
-  $('#linkBox').hidden = false;
-  $('#linkIn').focus();
+  if (!navigator.clipboard?.readText) { $('#linkBox').hidden = false; $('#linkIn').focus(); return; }
+  let text;
+  try { text = await navigator.clipboard.readText(); }
+  catch { toast('Tap the “Paste” bubble that pops up to allow it.'); return; }
+  if (music.parsePlaylistLink(text)) return importLink(text);
+  toast(text.trim() ? 'What you copied isn’t a playlist link. In the playlist, tap ⋯ → Share → Copy link.' : 'Nothing copied yet. In the playlist, tap ⋯ → Share → Copy link.', 5000);
 }
 
 // ------------------------------------------------------------------ audio (all phones play in unison)
@@ -403,7 +405,7 @@ function buildSongs() {
       <ol class="steps">
         <li>In Spotify, open a playlist of songs you love. <span class="dim small">Try <b>On Repeat</b>, <b>Your Top Songs 2025</b>, or your own.</span></li>
         <li>Tap <b>⋯</b> → <b>Share</b> → <b>Copy link</b>.</li>
-        <li><button class="btn-spotify paste-link">Paste playlist link</button></li>
+        <li><button class="btn-spotify paste-link">Paste playlist link</button><span class="dim small"> then tap <b>Paste</b> in the bubble</span></li>
       </ol>
       <p class="dim small" style="margin-top:10px">Spotify shares the first 100 songs of each playlist. Paste more playlists to add more.</p>
     </div>
@@ -416,6 +418,7 @@ function buildSongs() {
       <p id="appleStatus" class="small"></p>
       <p class="small" style="margin-top:10px"><b>Quickest:</b> on a playlist (like <b>Replay 2025</b>), tap <b>⋯</b> → <b>Share</b> → <b>Copy link</b>.</p>
       <button class="btn-apple paste-link" style="margin-top:10px">Paste playlist link</button>
+      <p class="dim small" style="margin-top:6px">Then tap <b>Paste</b> in the bubble that pops up (an iPhone privacy step).</p>
       <details class="more">
         <summary>Or use your most-played songs</summary>
         <ol class="steps">

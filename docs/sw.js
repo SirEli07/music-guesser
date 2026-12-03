@@ -1,5 +1,5 @@
 // Network first (so updates show up right away), cached copy when offline / flaky.
-const CACHE = 'music-guesser-v11';
+const CACHE = 'music-guesser-v12';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
