@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js?v=9';
+import * as music from './music.js?v=10';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
@@ -28,7 +28,7 @@ export class Game {
       for (let i = 0; i < fans.length; i++) {
         const p = fans[(turn + i) % fans.length];
         const counts = new Map();
-        for (const f of p.favs) if (!music.artistReady(f.artist)) counts.set(f.artist, (counts.get(f.artist) || 0) + 1);
+        for (const f of p.favs) if (!music.artistTried(f.artist)) counts.set(f.artist, (counts.get(f.artist) || 0) + 1);
         if (!counts.size) continue;
         const artist = [...counts].sort((a, b) => b[1] - a[1])[0][0]; // their most-listed artist first
         if (await music.prefetchArtist(artist) && this.phase === 'lobby') this.broadcast(); // update the readiness bar
@@ -190,7 +190,7 @@ export class Game {
     const k = this.prepared % fans.length;
     for (let i = 0; i < fans.length; i++) {
       const p = fans[(k + i) % fans.length];
-      const shuffled = [...p.favs].sort(() => Math.random() - 0.5);
+      const shuffled = [...p.favs].filter((f) => music.artistReady(f.artist) || !music.artistTried(f.artist)).sort(() => Math.random() - 0.5); // skip artists Apple couldn't find
       // artists already looked up cost nothing, so try those first; allow at most 2 new lookups
       const order = [...shuffled.filter((f) => music.artistReady(f.artist)), ...shuffled.filter((f) => !music.artistReady(f.artist))].slice(0, 12);
       // budget: up to 3 new artist lookups and 2 targeted song searches per question (Apple allows ~18/min)
@@ -272,6 +272,7 @@ export class Game {
       const a = this.q.answer;
       s.reveal = { correct: this.q.correct, title: a.title, artist: a.artist, album: a.album, art: a.art, endAt: this.revealEnd, from: this.q.from };
     }
+    if (this.phase === 'lobby') s.lookups = { artists: music.stats.artists, failed: music.stats.failed, refused: music.stats.refused };
     if (this.phase === 'loading') s.round = { n: this.roundN, total: this.settings.rounds, busy: !!music.stats.waitingSince };
     return s;
   }
@@ -286,11 +287,14 @@ export class Game {
 export const READY_TARGET = 3;
 function prepOf(favs) {
   let ready = 0, unknown = 0;
+  const artists = new Set();
   for (const f of favs) {
     const s = music.favStatus(f);
     if (s === 'ready') ready++; else if (s === 'unknown') unknown++;
+    if (s !== 'unknown' && music.artistReady(f.artist)) artists.add(f.artist);
   }
-  return { ready, done: ready >= READY_TARGET || unknown === 0 };
+  const score = Math.max(ready, artists.size); // either is enough to start without waiting
+  return { ready: Math.min(score, READY_TARGET), done: score >= READY_TARGET || unknown === 0 };
 }
 
 function cleanFavs(favs) {

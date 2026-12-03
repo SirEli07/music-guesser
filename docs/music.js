@@ -14,7 +14,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const WINDOW = 60e3, MAX_PER_WINDOW = 18;
 const sent = [];
 let queue = Promise.resolve();
-export const stats = { requests: 0, refused: 0, waitingSince: 0 };
+export const stats = { requests: 0, refused: 0, waitingSince: 0, artists: 0, failed: 0 };
 function slot() {
   const turn = queue.then(async () => {
     for (;;) {
@@ -36,7 +36,8 @@ function getJSON(url, tries = 3) {
       await slot();
       stats.requests++;
       try {
-        const r = await fetch(url);
+        const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 10000); // phones on bad Wi-Fi can hang forever
+        const r = await fetch(url, { signal: ctl.signal }).finally(() => clearTimeout(timer));
         if (r.status === 403 || r.status === 429) { stats.refused++; throw Object.assign(new Error('Apple is busy'), { busy: true }); }
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const data = await r.json();
@@ -214,10 +215,12 @@ export const artistReady = (name) => isCached(poolUrl(name));
 // starts right away always has room for its own lookups. Returns false when it held back.
 const SPARE = MAX_PER_WINDOW / 2;
 function usedThisWindow() { while (sent.length && Date.now() - sent[0] > WINDOW) sent.shift(); return sent.length; }
+const failed = new Set();
+export const artistTried = (name) => failed.has(name) || artistReady(name);
 export async function prefetchArtist(name) {
-  if (artistReady(name)) return true;
-  if (usedThisWindow() >= SPARE || stats.waitingSince || inflight.size) return false;
-  await artistPool(name).catch(() => {});
+  if (artistTried(name)) return true;
+  if (usedThisWindow() >= SPARE || stats.waitingSince) return false;
+  try { await artistPool(name); stats.artists++; } catch { failed.add(name); stats.failed++; } // don't retry a failing artist forever
   return true;
 }
 async function artistPool(name) {
@@ -243,6 +246,7 @@ const sameSong = (a, b) => { const x = baseTitle(a), y = baseTitle(b); return x 
 const favMemo = new Map();
 export function favStatus(fav) {
   const url = poolUrl(fav.artist);
+  if (failed.has(fav.artist)) return 'missing';
   if (!cache.has(url)) return 'unknown';
   const key = fav.artist + '\n' + fav.title;
   if (!favMemo.has(key)) {

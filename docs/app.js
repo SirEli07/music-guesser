@@ -1,10 +1,10 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js?v=9';
-import { hostSession, joinSession, cleanCode } from './net.js?v=9';
-import * as music from './music.js?v=9';
+import { Game } from './game.js?v=10';
+import { hostSession, joinSession, cleanCode } from './net.js?v=10';
+import * as music from './music.js?v=10';
 
 // Shown faintly at the bottom of every screen. Bump with every release (also the ?v= tags and sw.js cache name).
-const VERSION = 9;
+const VERSION = 10;
 document.getElementById('ver').textContent = 'v' + VERSION;
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
@@ -561,12 +561,13 @@ function readiness() {
   const fans = S.players.filter((p) => p.prep);
   if (!fans.length) return '';
   const T = 3, got = fans.reduce((a, p) => a + (p.prep.done ? T : Math.min(p.prep.ready, T)), 0), pct = Math.round((100 * got) / (T * fans.length));
-  const waiting = fans.filter((p) => !p.prep.done).map((p) => p.name);
+  const waiting = fans.filter((p) => !p.prep.done).map((p) => `${p.name} ${p.prep.ready}/${T}`);
+  const L = S.lookups, stat = L ? `<p class="tiny">${L.artists} artist${L.artists === 1 ? '' : 's'} looked up${L.failed ? ` · ${L.failed} failed` : ''}${L.refused ? ` · Apple busy ×${L.refused}` : ''}</p>` : '';
   return `<div class="ready ${waiting.length ? '' : 'ok'}">
     <div class="ready-bar"><div style="width:${pct}%"></div></div>
     <p class="small">${waiting.length
       ? `Getting Blend songs ready… <span class="dim">(${esc(waiting.join(', '))})</span>`
-      : '✓ Blend songs ready. Start anytime!'}</p></div>`;
+      : '✓ Blend songs ready. Start anytime!'}</p>${stat}</div>`;
 }
 
 // Guests: how good is the connection to the host? (helps explain late audio)
