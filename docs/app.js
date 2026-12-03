@@ -1,10 +1,10 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js?v=12';
-import { hostSession, joinSession, cleanCode } from './net.js?v=12';
-import * as music from './music.js?v=12';
+import { Game } from './game.js?v=13';
+import { hostSession, joinSession, cleanCode } from './net.js?v=13';
+import * as music from './music.js?v=13';
 
 // Shown faintly at the bottom of every screen. Bump with every release (also the ?v= tags and sw.js cache name).
-const VERSION = 12;
+const VERSION = 13;
 document.getElementById('ver').textContent = 'v' + VERSION;
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
@@ -146,13 +146,30 @@ async function importLink(text) {
 // iPhones always confirm clipboard reads with their own small "Paste" bubble (a privacy rule no
 // website can skip), so this is our button + Apple's bubble. Only fall back to a paste box when
 // the clipboard can't be read at all, not when the bubble was dismissed.
+// Spotify / Apple Music copy a *link* (not plain text), and iPhone Safari's readText() returns ""
+// for that. clipboard.read() sees every format, including the link ("text/uri-list").
+async function readClipboard() {
+  if (navigator.clipboard?.read) {
+    const parts = [];
+    for (const item of await navigator.clipboard.read()) {
+      for (const type of ['text/uri-list', 'text/plain', 'text/html']) {
+        if (item.types.includes(type)) { try { parts.push(await (await item.getType(type)).text()); } catch { /* skip */ } }
+      }
+    }
+    return parts.join('\n');
+  }
+  return navigator.clipboard.readText();
+}
+
 async function pasteLink() {
-  if (!navigator.clipboard?.readText) { $('#linkBox').hidden = false; $('#linkIn').focus(); return; }
+  const box = () => { $('#linkBox').hidden = false; $('#linkIn').focus(); };
+  if (!navigator.clipboard?.read && !navigator.clipboard?.readText) return box();
   let text;
-  try { text = await navigator.clipboard.readText(); }
+  try { text = await readClipboard(); }
   catch { toast('Tap the “Paste” bubble that pops up to allow it.'); return; }
-  if (music.parsePlaylistLink(text)) return importLink(text);
-  toast(text.trim() ? 'What you copied isn’t a playlist link. In the playlist, tap ⋯ → Share → Copy link.' : 'Nothing copied yet. In the playlist, tap ⋯ → Share → Copy link.', 5000);
+  if (music.parsePlaylistLink(text)) return importLink(text.match(/https?:\/\/\S+/g)?.find((u) => music.parsePlaylistLink(u)) || text);
+  if (!text.trim()) { box(); toast('Long-press the box and tap Paste.'); return; } // couldn't read this kind of copy: paste by hand
+  toast('What you copied isn’t a playlist link. In the playlist, tap ⋯ → Share → Copy link.', 5000);
 }
 
 // ------------------------------------------------------------------ audio (all phones play in unison)
