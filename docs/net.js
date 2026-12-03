@@ -36,7 +36,7 @@ export function hostSession({ game, me, onReady, onState, onError }) {
         const old = conns.get(pid);
         if (old && old.conn !== conn) old.conn.close();
         conns.set(pid, { conn, seen: Date.now() });
-        game.addPlayer(pid, d.name, d.favs, (state) => conn.open && conn.send({ t: 'state', state }));
+        game.addPlayer(pid, d.name, d.favs, (state) => { try { if (conn.open) conn.send({ t: 'state', state }); } catch { /* closing */ } });
         return;
       }
       if (d.t === 'action' && pid) conn.send({ t: 'reply', id: d.id, r: game.action(pid, d.msg) });

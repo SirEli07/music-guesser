@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js?v=10';
+import * as music from './music.js?v=11';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
@@ -31,7 +31,8 @@ export class Game {
         for (const f of p.favs) if (!music.artistTried(f.artist)) counts.set(f.artist, (counts.get(f.artist) || 0) + 1);
         if (!counts.size) continue;
         const artist = [...counts].sort((a, b) => b[1] - a[1])[0][0]; // their most-listed artist first
-        if (await music.prefetchArtist(artist) && this.phase === 'lobby') this.broadcast(); // update the readiness bar
+        try { if (await music.prefetchArtist(artist) && this.phase === 'lobby') this.broadcast(); } // update the readiness bar
+        catch (e) { console.warn('warm-up', e); } // never let one bad lookup stop the warm-up
         break;
       }
       turn++;
@@ -272,13 +273,16 @@ export class Game {
       const a = this.q.answer;
       s.reveal = { correct: this.q.correct, title: a.title, artist: a.artist, album: a.album, art: a.art, endAt: this.revealEnd, from: this.q.from };
     }
-    if (this.phase === 'lobby') s.lookups = { artists: music.stats.artists, failed: music.stats.failed, refused: music.stats.refused };
+    if (this.phase === 'lobby') s.lookups = { artists: music.stats.artists, failed: music.stats.failed, refused: music.stats.refused, error: music.stats.lastError, relay: music.stats.viaRelay };
     if (this.phase === 'loading') s.round = { n: this.roundN, total: this.settings.rounds, busy: !!music.stats.waitingSince };
     return s;
   }
 
   broadcast() {
-    for (const p of this.players.values()) if (p.connected && p.send) p.send(this.viewFor(p));
+    for (const p of this.players.values()) {
+      if (!p.connected || !p.send) continue;
+      try { p.send(this.viewFor(p)); } catch (e) { console.warn('send failed', p.name, e); } // one bad connection must not stop the game
+    }
   }
 }
 

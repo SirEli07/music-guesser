@@ -14,7 +14,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const WINDOW = 60e3, MAX_PER_WINDOW = 18;
 const sent = [];
 let queue = Promise.resolve();
-export const stats = { requests: 0, refused: 0, waitingSince: 0, artists: 0, failed: 0 };
+export const stats = { requests: 0, refused: 0, waitingSince: 0, artists: 0, failed: 0, lastError: '', viaRelay: 0 };
 function slot() {
   const turn = queue.then(async () => {
     for (;;) {
@@ -28,6 +28,36 @@ function slot() {
   return turn.then(() => { stats.waitingSince = 0; });
 }
 
+// Apple sometimes blocks a home network's lookups for a while (on iPhones that shows up as "Load failed").
+// Then the same lookup goes through a free relay, which asks Apple from somewhere else.
+const RELAY = 'https://r.jina.ai/';
+let relayFirst = false, directFails = 0;
+async function timed(url, opts = {}) {
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000); // phones on bad Wi-Fi can hang forever
+  try { return await fetch(url, { ...opts, signal: ctl.signal }); } finally { clearTimeout(timer); }
+}
+async function direct(url) {
+  const r = await timed(url);
+  if (r.status === 403 || r.status === 429) { stats.refused++; throw Object.assign(new Error('Apple is busy'), { busy: true }); }
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+async function relayed(url) {
+  const r = await timed(RELAY + url, { headers: { 'X-Return-Format': 'text' } });
+  if (!r.ok) throw new Error('relay HTTP ' + r.status);
+  const text = await r.text();
+  const data = JSON.parse(text.slice(text.indexOf('{')));
+  stats.viaRelay++;
+  return data;
+}
+async function load(url) {
+  if (relayFirst) { try { return await relayed(url); } catch { return direct(url); } }
+  try { const d = await direct(url); directFails = 0; return d; } catch (e) {
+    if (++directFails >= 2) relayFirst = true; // Apple keeps refusing this network: use the relay first from now on
+    try { return await relayed(url); } catch { throw e; }
+  }
+}
+
 function getJSON(url, tries = 3) {
   if (cache.has(url)) return Promise.resolve(cache.get(url));
   if (inflight.has(url)) return inflight.get(url); // same request already on its way
@@ -36,14 +66,11 @@ function getJSON(url, tries = 3) {
       await slot();
       stats.requests++;
       try {
-        const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 10000); // phones on bad Wi-Fi can hang forever
-        const r = await fetch(url, { signal: ctl.signal }).finally(() => clearTimeout(timer));
-        if (r.status === 403 || r.status === 429) { stats.refused++; throw Object.assign(new Error('Apple is busy'), { busy: true }); }
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        const data = await r.json();
+        const data = await load(url);
         cache.set(url, data);
         return data;
       } catch (e) {
+        stats.lastError = e.name === 'AbortError' ? 'timed out' : e.busy ? 'Apple said busy' : `${e.name}: ${e.message}`.slice(0, 60);
         if (i === tries - 1) throw e;
         await sleep(e.busy ? 8000 : 1500 * (i + 1));
       }
@@ -215,16 +242,18 @@ export const artistReady = (name) => isCached(poolUrl(name));
 // starts right away always has room for its own lookups. Returns false when it held back.
 const SPARE = MAX_PER_WINDOW / 2;
 function usedThisWindow() { while (sent.length && Date.now() - sent[0] > WINDOW) sent.shift(); return sent.length; }
-const failed = new Set();
+// Artists whose lookup failed are skipped for 2 minutes (not forever: it may have been a network blip).
+const failedAt = new Map();
+const failed = { has: (name) => Date.now() - (failedAt.get(name) || 0) < 120e3, add: (name) => failedAt.set(name, Date.now()) };
 export const artistTried = (name) => failed.has(name) || artistReady(name);
 export async function prefetchArtist(name) {
   if (artistTried(name)) return true;
   if (usedThisWindow() >= SPARE || stats.waitingSince) return false;
-  try { await artistPool(name); stats.artists++; } catch { failed.add(name); stats.failed++; } // don't retry a failing artist forever
+  try { await artistPool(name, 1); stats.artists++; } catch { failed.add(name); stats.failed++; } // don't retry a failing artist forever
   return true;
 }
-async function artistPool(name) {
-  return poolFrom(name, tracks((await itunes('search', poolParams(name))).results));
+async function artistPool(name, tries) {
+  return poolFrom(name, tracks((await getJSON(poolUrl(name), tries)).results));
 }
 function poolFrom(name, res) {
   const want = norm(name);
