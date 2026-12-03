@@ -127,3 +127,4 @@ details.more summary { color: var(--dim); font-size: 14px; cursor: pointer; }
 .ready-bar > div { height: 100%; background: var(--accent2); border-radius: 99px; transition: width .4s; }
 .ready.ok .ready-bar > div { background: var(--good); }
 .tiny { font-size: 10px; opacity: .45; margin-top: 2px; }
+.btn-amazon { background: linear-gradient(135deg, #25d1da, #1a98ff); color: #04151f; width: 100%; }

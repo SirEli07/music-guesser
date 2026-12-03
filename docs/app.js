@@ -1,10 +1,10 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js?v=13';
-import { hostSession, joinSession, cleanCode } from './net.js?v=13';
-import * as music from './music.js?v=13';
+import { Game } from './game.js?v=14';
+import { hostSession, joinSession, cleanCode } from './net.js?v=14';
+import * as music from './music.js?v=14';
 
 // Shown faintly at the bottom of every screen. Bump with every release (also the ?v= tags and sw.js cache name).
-const VERSION = 13;
+const VERSION = 14;
 document.getElementById('ver').textContent = 'v' + VERSION;
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
@@ -122,18 +122,18 @@ async function pasteSongs() {
   $('#pasteArea').focus();
 }
 
-// Playlist link import (Spotify or Apple Music). No login: reads the playlist's public page.
+// Playlist link import (Spotify, Apple Music or Amazon Music). No login: reads the playlist's public page.
 let importing = false;
 async function importLink(text) {
   if (importing) return;
-  if (!music.parsePlaylistLink(text)) { toast('That isn’t a Spotify or Apple Music playlist link.'); return; }
+  if (!music.parsePlaylistLink(text)) { toast('That isn’t a Spotify, Apple Music or Amazon Music playlist link.'); return; }
   importing = true;
   updateSongs();
   try {
     const { service, songs } = await music.importPlaylist(text);
-    const src = service === 'spotify' ? 'spotify' : 'applelist';
+    const src = { spotify: 'spotify', amazon: 'amazon' }[service] || 'applelist';
     saveSongs([...mySongs(), ...songs.map((s) => ({ ...s, src }))]);
-    toast(`Added ${songs.length} songs from ${service === 'spotify' ? 'Spotify' : 'Apple Music'} 🎉`);
+    toast(`Added ${songs.length} songs from ${{ spotify: 'Spotify', amazon: 'Amazon Music' }[service] || 'Apple Music'} 🎉`);
     $('#linkBox').hidden = true;
   } catch (e) {
     toast(e.message, 5000);
@@ -428,7 +428,7 @@ function buildSongs() {
     </div>
     <div id="linkBox" class="card" hidden>
       <p class="dim small">Long-press the box and tap <b>Paste</b>:</p>
-      <div class="row" style="margin-top:8px"><input id="linkIn" type="text" placeholder="https://open.spotify.com/playlist/…" autocomplete="off"><button id="linkGo">Add</button></div>
+      <div class="row" style="margin-top:8px"><input id="linkIn" type="text" placeholder="Playlist link" autocomplete="off"><button id="linkGo">Add</button></div>
     </div>
     <div class="card">
       <h2>Apple Music <span class="free">free</span></h2>
@@ -448,6 +448,13 @@ function buildSongs() {
           <textarea id="pasteArea" rows="3" placeholder="Paste here"></textarea>
         </div>
       </details>
+    </div>
+    <div class="card">
+      <h2>Amazon Music <span class="free">free</span></h2>
+      <p id="amStatus" class="small"></p>
+      <p class="small" style="margin-top:6px">On a playlist, tap <b>⋯</b> → <b>Share</b> → <b>Copy link</b>.</p>
+      <button class="btn-amazon paste-link" style="margin-top:10px">Paste playlist link</button>
+      <p class="dim small" style="margin-top:6px">Then tap <b>Paste</b> in the bubble that pops up.</p>
     </div>
     <div class="card">
       <h2>Search songs or artists</h2>
@@ -507,6 +514,9 @@ function updateSongs() {
   if (awaitingPaste) $('details.more').open = true;
   $('#spStatus').innerHTML = loading || (sp ? `✓ ${sp} songs added <button class="link" id="rmSp">remove</button>` : '');
   if ($('#rmSp')) $('#rmSp').onclick = () => saveSongs(mySongs().filter((s) => s.src !== 'spotify'));
+  const am = songsFrom('amazon').length;
+  $('#amStatus').innerHTML = loading || (am ? `✓ ${am} songs added <button class="link" id="rmAm">remove</button>` : '');
+  if ($('#rmAm')) $('#rmAm').onclick = () => saveSongs(mySongs().filter((s) => s.src !== 'amazon'));
   app.querySelectorAll('.paste-link').forEach((b) => { b.disabled = importing; });
   const picked = mySongs().map((s, i) => ({ ...s, i })).filter((s) => s.src === 'search');
   $('#added').innerHTML = picked.map((s) => `<span class="chip">${esc(s.title ? `${s.title} · ${s.artist}` : s.artist)}<button data-i="${s.i}">×</button></span>`).join('');

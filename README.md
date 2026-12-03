@@ -46,3 +46,16 @@ There's no build step: edit the files in `docs/` and push. To preview on a compu
   `shortcuts sign -m anyone -i build/unsigned.shortcut -o "docs/Music Guesser.shortcut"`.
 - One-tap shortcut install: on an iPhone that has the shortcut, open Shortcuts, long-press it → **Share → Copy iCloud Link**, and paste the link into `SHORTCUT_ICLOUD` in `docs/app.js`.
   Until then, the button downloads the signed file instead.
+
+## Playlist relay (`relay/`)
+
+Browsers can't read Spotify / Apple Music / Amazon Music pages directly, so playlist links are
+fetched through a small Cloudflare Worker (free plan): `relay/worker.js`, deployed at
+`https://music-guesser-relay.music-guesser-relay.workers.dev`. It only answers the game's own site
+and only fetches those music sites. Public relays remain as a fallback.
+
+To update it after editing `relay/worker.js`:
+
+```bash
+cd relay && npx wrangler deploy
+```

@@ -1,3 +1,6 @@
 .DS_Store
 build/
 .claude/
+.wrangler/
+relay/.wrangler/
+relay/node_modules/

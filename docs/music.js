@@ -28,9 +28,18 @@ function slot() {
   return turn.then(() => { stats.waitingSince = 0; });
 }
 
+// Our own relay (relay/worker.js, a free Cloudflare Worker). It fetches pages browsers can't read
+// directly. Public relays are kept as a fallback, but they are often down or block some networks.
+export const MY_RELAY = 'https://music-guesser-relay.music-guesser-relay.workers.dev';
+const mine = (u) => `${MY_RELAY}/?url=${encodeURIComponent(u)}`;
+const haveRelay = !MY_RELAY.includes('RELAY_URL');
+
 // Apple sometimes blocks a home network's lookups for a while (on iPhones that shows up as "Load failed").
-// Then the same lookup goes through a free relay, which asks Apple from somewhere else.
-const RELAY = 'https://r.jina.ai/';
+// Then the same lookup goes through a relay, which asks Apple from somewhere else.
+const LOOKUP_RELAYS = [
+  ...(haveRelay ? [[mine, {}]] : []),
+  [(u) => 'https://r.jina.ai/' + u, { 'X-Return-Format': 'text' }],
+];
 let relayFirst = false, directFails = 0;
 async function timed(url, opts = {}) {
   const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000); // phones on bad Wi-Fi can hang forever
@@ -43,12 +52,18 @@ async function direct(url) {
   return r.json();
 }
 async function relayed(url) {
-  const r = await timed(RELAY + url, { headers: { 'X-Return-Format': 'text' } });
-  if (!r.ok) throw new Error('relay HTTP ' + r.status);
-  const text = await r.text();
-  const data = JSON.parse(text.slice(text.indexOf('{')));
-  stats.viaRelay++;
-  return data;
+  let err;
+  for (const [via, headers] of LOOKUP_RELAYS) {
+    try {
+      const r = await timed(via(url), { headers });
+      if (!r.ok) throw new Error('relay HTTP ' + r.status);
+      const text = await r.text();
+      const data = JSON.parse(text.slice(text.indexOf('{')));
+      stats.viaRelay++;
+      return data;
+    } catch (e) { err = e; }
+  }
+  throw err;
 }
 async function load(url) {
   if (relayFirst) { try { return await relayed(url); } catch { return direct(url); } }
@@ -114,11 +129,12 @@ export async function search(term) {
   };
 }
 
-// ---------- playlist links (Spotify / Apple Music), no login needed
+// ---------- playlist links (Spotify / Apple Music / Amazon Music), no login needed
 // The playlist's public web page lists its songs. Browsers can't read other sites' pages
-// directly, so it is fetched through a free public relay (several, in case one is down).
+// directly, so it is fetched through our relay (public relays as a fallback).
 
 const RELAYS = [ // [address, how to unwrap the reply, extra headers]
+  ...(haveRelay ? [[mine, (body) => body]] : []),
   [(u) => `https://r.jina.ai/${u}`, (body) => body, { 'X-Return-Format': 'html' }],
   [(u) => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}`, (body) => JSON.parse(body).contents || ''],
   [(u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`, (body) => body],
@@ -130,7 +146,7 @@ async function fetchPage(url) {
   for (const [relay, unwrap, headers] of RELAYS) {
     try {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 15000);
+      const timer = setTimeout(() => ctrl.abort(), 25000); // Amazon's pages are big (~1 MB)
       const r = await fetch(relay(url), { signal: ctrl.signal, headers: headers || {} });
       clearTimeout(timer);
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -140,6 +156,25 @@ async function fetchPage(url) {
     } catch (e) { lastErr = e; }
   }
   throw new Error("Couldn't load that link right now (" + (lastErr?.message || 'network') + '). Try again in a minute.');
+}
+
+// Amazon's finished page has one row per song labelled "Title by Artist, Other Artist".
+// The page's structured data lists the exact titles, which tells us where the title ends.
+const unescapeHTML = (s) => s.replace(/&(#x?[0-9a-f]+|amp|quot|apos|lt|gt|#39);/gi, (m, e) => {
+  const named = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>' }[e.toLowerCase()];
+  if (named) return named;
+  const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+  return Number.isFinite(n) ? String.fromCodePoint(n) : m;
+});
+export function amazonSongs(html) {
+  const labels = [...html.matchAll(/aria-label="([^"]*)" role="button"[^>]*data-testid="ListItem"/g)].map((m) => unescapeHTML(m[1]));
+  const ld = scriptJSON(html, /<script[^>]*type="application\/ld\+json"[^>]*>(.*?)<\/script>/s);
+  const titles = (ld?.track?.itemListElement || []).map((x) => unescapeHTML(x.item?.name || ''));
+  return labels.map((label, i) => {
+    const t = titles[i] && label.startsWith(titles[i] + ' by ') ? titles[i] : label.slice(0, label.lastIndexOf(' by '));
+    const artist = label.slice(t.length + 4).split(', ')[0].trim();
+    return { title: t.trim(), artist };
+  }).filter((s) => s.title && s.artist);
 }
 
 // every object anywhere in `data` that passes `test`
@@ -157,16 +192,26 @@ export function parsePlaylistLink(text) {
   if (sp) return { service: 'spotify', page: `https://open.spotify.com/embed/${sp[1]}/${sp[2]}` };
   if (/spotify\.link\/|spotify\.app\.link\//.test(url)) return { service: 'spotify', page: url, short: true };
   if (/music\.apple\.com\/.+\/(playlist|album)\//.test(url)) return { service: 'apple', page: url.split('?')[0] };
+  // Amazon: music.amazon.com/playlists/…, /user-playlists/…, /albums/…, or amazon.com/music/player/…
+  const am = url.match(/(music\.amazon\.[a-z.]+|amazon\.[a-z.]+\/music\/player)\/(playlists|user-playlists|albums)\/([A-Za-z0-9]+)/);
+  if (am) {
+    const host = am[1].startsWith('music.') ? am[1] : 'music.amazon.com';
+    return { service: 'amazon', page: `https://${host}/${am[2]}/${am[3]}?ssr=true` }; // ssr=true: Amazon sends the finished page, songs included
+  }
+  if (/\/\/(a\.co|amzn\.to)\//.test(url)) return { service: 'amazon', page: url, short: true };
   return null;
 }
 
 export async function importPlaylist(text) {
   let link = parsePlaylistLink(text);
-  if (!link) throw new Error('Paste a Spotify or Apple Music playlist link.');
+  if (!link) throw new Error('Paste a Spotify, Apple Music or Amazon Music playlist link.');
   let html = await fetchPage(link.page);
-  if (link.short) { // spotify.link/… short links: find the real playlist address in the page
-    const real = parsePlaylistLink((html.match(/https:\/\/open\.spotify\.com\/[^"'\s<>]+/) || [])[0] || '');
-    if (!real || real.short) throw new Error("Couldn't open that Spotify link. Try “Copy link” again.");
+  if (link.short) { // short links (spotify.link, a.co): find the real playlist address in the page
+    const found = link.service === 'amazon'
+      ? (html.match(/(?:user-playlists|playlists|albums)\/[A-Za-z0-9]+/) || [])[0]
+      : (html.match(/https:\/\/open\.spotify\.com\/[^"'\s<>]+/) || [])[0];
+    const real = parsePlaylistLink(link.service === 'amazon' && found ? `https://music.amazon.com/${found}` : found || '');
+    if (!real || real.short) throw new Error("Couldn't open that link. Try “Copy link” again.");
     link = real;
     html = await fetchPage(link.page);
   }
@@ -175,6 +220,8 @@ export async function importPlaylist(text) {
     const data = scriptJSON(html, /<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s);
     songs = collect(data, (o) => typeof o.uri === 'string' && o.uri.startsWith('spotify:track:') && o.title && o.subtitle)
       .map((t) => ({ title: t.title, artist: t.subtitle.split(',')[0].trim() }));
+  } else if (link.service === 'amazon') {
+    songs = amazonSongs(html);
   } else {
     const data = scriptJSON(html, /<script[^>]*id="serialized-server-data"[^>]*>(.*?)<\/script>/s);
     songs = collect(data, (o) => typeof o.title === 'string' && typeof o.artistName === 'string')
