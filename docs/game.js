@@ -1,5 +1,5 @@
 // The game itself. It runs only on the HOST's phone; other phones send it actions and get state back.
-import * as music from './music.js?v=8';
+import * as music from './music.js?v=9';
 
 const COUNTDOWN_MS = 3500; // "3, 2, 1" before each song (phones buffer the clip meanwhile)
 const REVEAL_MS = 2000;    // song keeps playing this long after everyone answers
@@ -31,7 +31,7 @@ export class Game {
         for (const f of p.favs) if (!music.artistReady(f.artist)) counts.set(f.artist, (counts.get(f.artist) || 0) + 1);
         if (!counts.size) continue;
         const artist = [...counts].sort((a, b) => b[1] - a[1])[0][0]; // their most-listed artist first
-        await music.prefetchArtist(artist);
+        if (await music.prefetchArtist(artist) && this.phase === 'lobby') this.broadcast(); // update the readiness bar
         break;
       }
       turn++;
@@ -257,6 +257,7 @@ export class Game {
       players: [...this.players.values()].sort((a, b) => a.order - b.order).map((x) => ({
         id: x.id, name: x.name, score: x.score, connected: x.connected, favCount: x.favs.length,
         answered: !!x.answer, last: this.phase === 'lobby' ? null : x.last,
+        ...(this.phase === 'lobby' && x.favs.length ? { prep: prepOf(x.favs) } : {}),
       })),
     };
     if ((this.phase === 'round' || this.phase === 'reveal') && this.q) {
@@ -278,6 +279,18 @@ export class Game {
   broadcast() {
     for (const p of this.players.values()) if (p.connected && p.send) p.send(this.viewFor(p));
   }
+}
+
+// How many of a player's songs can be played without waiting on Apple. A player is "done" with
+// 3 ready songs (enough for the first questions), or once every one of their artists was looked up.
+export const READY_TARGET = 3;
+function prepOf(favs) {
+  let ready = 0, unknown = 0;
+  for (const f of favs) {
+    const s = music.favStatus(f);
+    if (s === 'ready') ready++; else if (s === 'unknown') unknown++;
+  }
+  return { ready, done: ready >= READY_TARGET || unknown === 0 };
 }
 
 function cleanFavs(favs) {

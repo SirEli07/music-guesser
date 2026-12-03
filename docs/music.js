@@ -221,7 +221,9 @@ export async function prefetchArtist(name) {
   return true;
 }
 async function artistPool(name) {
-  const res = tracks((await itunes('search', poolParams(name))).results);
+  return poolFrom(name, tracks((await itunes('search', poolParams(name))).results));
+}
+function poolFrom(name, res) {
   const want = norm(name);
   const credited = (t) => norm(t.artist) === want || t.artist.toLowerCase().split(/\s*(?:,|&|\bx\b|feat\.?|with)\s*/).some((a) => norm(a) === want);
   const real = (t) => !/instrumental|karaoke|sped up|slowed|a cappella|acapella/i.test(t.title);
@@ -236,6 +238,20 @@ const sameSong = (a, b) => { const x = baseTitle(a), y = baseTitle(b); return x 
  * catalog (e.g. brand-new or unreleased) and another song by the same artist was used instead.
  * `deep` allows one extra search for songs outside the artist's top 200.
  */
+/** Without any network: 'ready' (song found, plays instantly), 'missing' (artist looked up, song not
+ *  in Apple's catalog), or 'unknown' (artist not looked up yet). Used for the lobby's readiness bar. */
+const favMemo = new Map();
+export function favStatus(fav) {
+  const url = poolUrl(fav.artist);
+  if (!cache.has(url)) return 'unknown';
+  const key = fav.artist + '\n' + fav.title;
+  if (!favMemo.has(key)) {
+    const pool = poolFrom(fav.artist, tracks(cache.get(url).results));
+    favMemo.set(key, (fav.title ? pool.some((t) => sameSong(t.title, fav.title)) : pool.length > 0) ? 'ready' : 'missing');
+  }
+  return favMemo.get(key);
+}
+
 export async function resolveFavorite(fav, { deep = true } = {}) {
   const pool = await artistPool(fav.artist);
   let searched = false;

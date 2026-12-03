@@ -121,3 +121,8 @@ details.more summary { color: var(--dim); font-size: 14px; cursor: pointer; }
 .banner.show { transform: none; }
 .spinner { width: 42px; height: 42px; border: 4px solid var(--card2); border-top-color: var(--accent); border-radius: 50%; margin: 20vh auto 12px; animation: spin .8s linear infinite; }
 .ver { position: fixed; left: 0; right: 0; bottom: calc(4px + var(--safe-b)); text-align: center; font-size: 10px; color: var(--dim); opacity: .3; pointer-events: none; z-index: 1; }
+.ready { margin-bottom: 12px; text-align: center; color: var(--dim); }
+.ready.ok { color: var(--good); }
+.ready-bar { height: 6px; background: var(--card2); border-radius: 99px; overflow: hidden; margin-bottom: 6px; }
+.ready-bar > div { height: 100%; background: var(--accent2); border-radius: 99px; transition: width .4s; }
+.ready.ok .ready-bar > div { background: var(--good); }

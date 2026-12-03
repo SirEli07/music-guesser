@@ -1,10 +1,10 @@
 // Music Guesser — UI. One phone hosts (runs game.js), the others join with a 4-letter code.
-import { Game } from './game.js?v=8';
-import { hostSession, joinSession, cleanCode } from './net.js?v=8';
-import * as music from './music.js?v=8';
+import { Game } from './game.js?v=9';
+import { hostSession, joinSession, cleanCode } from './net.js?v=9';
+import * as music from './music.js?v=9';
 
 // Shown faintly at the bottom of every screen. Bump with every release (also the ?v= tags and sw.js cache name).
-const VERSION = 8;
+const VERSION = 9;
 document.getElementById('ver').textContent = 'v' + VERSION;
 
 // The Apple Music import uses an iOS Shortcut (free; reads the library on the phone itself).
@@ -547,12 +547,26 @@ function updateLobby() {
       <p class="dim small" style="margin-top:4px">${MODES[st.mode][1]}</p>`;
   }
   const hostName = S.players.find((p) => p.id === S.hostId)?.name || 'the host';
-  $('#startArea').innerHTML = host
+  $('#startArea').innerHTML = readiness() + (host
     ? `<button id="startBtn" class="btn-primary">Start game ▶</button>
        <p class="center dim small" style="margin-top:10px">You're hosting. Keep this screen open until the game ends.</p>`
-    : `<p class="center dim">Waiting for ${esc(hostName)} to start…</p><p id="link" class="center dim small" style="margin-top:6px"></p>`;
+    : `<p class="center dim">Waiting for ${esc(hostName)} to start…</p><p id="link" class="center dim small" style="margin-top:6px"></p>`);
   if (host) $('#startBtn').onclick = () => { unlockAudio(); act({ type: 'start' }); };
   showLinkInfo();
+}
+
+// Blend only: are everyone's songs looked up yet? (Apple limits lookups, so the lobby does it ahead of time.)
+function readiness() {
+  if (S.settings.mode !== 'blend') return '';
+  const fans = S.players.filter((p) => p.prep);
+  if (!fans.length) return '';
+  const T = 3, got = fans.reduce((a, p) => a + (p.prep.done ? T : Math.min(p.prep.ready, T)), 0), pct = Math.round((100 * got) / (T * fans.length));
+  const waiting = fans.filter((p) => !p.prep.done).map((p) => p.name);
+  return `<div class="ready ${waiting.length ? '' : 'ok'}">
+    <div class="ready-bar"><div style="width:${pct}%"></div></div>
+    <p class="small">${waiting.length
+      ? `Getting Blend songs ready… <span class="dim">(${esc(waiting.join(', '))})</span>`
+      : '✓ Blend songs ready. Start anytime!'}</p></div>`;
 }
 
 // Guests: how good is the connection to the host? (helps explain late audio)
