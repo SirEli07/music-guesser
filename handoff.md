@@ -81,7 +81,7 @@ iPhone (host)                       iPhone (guest)
 | `docs/style.css` | All styles (dark theme). |
 | `docs/sw.js` | Service worker: network-first with `cache: 'no-cache'`, offline fallback. Cache name `music-guesser-vN`. |
 | `docs/manifest.webmanifest`, `docs/icon-*.png` | PWA install. Icons are made by `tools/make_icons.py`. |
-| `docs/Music Guesser.shortcut` | Signed iOS Shortcut (made by `tools/make_shortcut.py`, signed with `shortcuts sign -m anyone`). **See §9: currently deleted in the working tree.** |
+| `docs/Music Guesser.shortcut` | Signed iOS Shortcut (made by `tools/make_shortcut.py`, signed with `shortcuts sign -m anyone`). |
 | `relay/worker.js`, `relay/wrangler.toml` | Cloudflare Worker relay (see §7). |
 | `tools/` | Python helpers to regenerate icons and the shortcut. |
 | `README.md` | User-facing setup notes, plus the relay deploy command. |
@@ -210,10 +210,7 @@ iPhone (host)                       iPhone (guest)
 
 ## 9. Open issues / ideas
 
-- **`docs/Music Guesser.shortcut` is deleted in the working tree** (not committed). The app still links to it
-  (`SHORTCUT_URL` in app.js), so "Get the shortcut" would 404 if that deletion were pushed. Ask the owner whether it was intentional.
-  Either restore it (`git checkout -- "docs/Music Guesser.shortcut"`) or remove the shortcut option from the UI.
-  `SHORTCUT_ICLOUD` can hold an iCloud share link for one-tap install.
+- `SHORTCUT_ICLOUD` (app.js) is empty; setting an iCloud share link would make the Apple most-played shortcut a one-tap install.
 - **Blend's backup route for blocked Apple searches is weak:**
   - Cloudflare gets 429 from Apple.
   - Jina blocks AT&T (AS7018) networks.
@@ -238,4 +235,4 @@ iPhone (host)                       iPhone (guest)
 | v12 | Per-session shuffled Blend decks (no repeats across games); no second paste box. |
 | v13 | Paste reads copied links via `clipboard.read()` (`text/uri-list`). |
 | v14 | Amazon Music playlist import; own Cloudflare relay for playlist pages. |
-| (docs) | Added this handoff.md (2026-12-18). |
+| (docs) | Added this handoff.md (2026-12-18). Restored the accidentally deleted shortcut file locally (it was never removed from the live site). |
